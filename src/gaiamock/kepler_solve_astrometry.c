@@ -2110,7 +2110,14 @@ static int compare_astfit_seed(const void* a, const void* b) {
     return (x < y) ? -1 : (x > y);
 }
 
-static void astfit_v2_search(double* t_ast_yr, double* psi, double *plx_factor, double* ast_obs, double* ast_err, double* L, double* U, double* results, int n_obs, int reject_outlier, int approx_grid, int use_lm) {
+/* runner_up: NULL, or 4 doubles that receive the best solution at a different period (P, phi_p, e, chi2): the lowest
+   chi2 among the endpoints of the local optimizations whose period differs from the final one by more than
+   ASTFIT_V2_RUNNER_UP_DLNP in ln P, after the same final polish. If the polish carries an endpoint to the final
+   period it was not a separate minimum, and the next endpoint is tried. NAN, NAN, NAN, INFINITY if there is none.
+   The search itself is unchanged, so results[] is the same with or without runner_up. */
+#define ASTFIT_V2_RUNNER_UP_DLNP 0.05
+#define ASTFIT_V2_RUNNER_UP_TRIES 4
+static void astfit_v2_search(double* t_ast_yr, double* psi, double *plx_factor, double* ast_obs, double* ast_err, double* L, double* U, double* results, int n_obs, int reject_outlier, int approx_grid, int use_lm, double* runner_up) {
     AstfitWorkspace* w = astfit_workspace_create(t_ast_yr, psi, plx_factor, ast_obs, ast_err, n_obs, reject_outlier);
     double T = fmax(w->tspan, 1.0);
     int full_phase = (U[1] - L[1] >= 2 * PI - 1e-10);
@@ -2215,6 +2222,8 @@ static void astfit_v2_search(double* t_ast_yr, double* psi, double *plx_factor, 
     /* 4. local optimization from every periodogram minimum (circular) and the best eccentric seeds */
     double best_chi2 = INFINITY;
     double best_x[3] = {(U[0] + L[0]) / 2.0, (U[1] + L[1]) / 2.0, (U[2] + L[2]) / 2.0};
+    AstfitSeed* ends = runner_up ? (AstfitSeed*)malloc(sizeof(AstfitSeed) * (n_peak_seeds + n_seeds + 1)) : NULL;
+    int n_ends = 0;
     for (int pass = 0; pass < 2; pass++) {
         int lm = use_lm && full_phase && !reject_outlier;
         int max_ecc = lm ? ASTFIT_V2_LM_N_ECC_STARTS : ASTFIT_V2_N_ECC_STARTS;
@@ -2238,6 +2247,7 @@ static void astfit_v2_search(double* t_ast_yr, double* psi, double *plx_factor, 
                 chi2 = astfit_workspace_chi2(w, x[0], x[1], x[2]);
             }
             if (chi2 < best_chi2) { best_chi2 = chi2; memcpy(best_x, x, sizeof best_x); }
+            if (ends && isfinite(chi2)) { AstfitSeed s = {chi2, x[0], x[1], x[2]}; ends[n_ends++] = s; }
         }
     }
 
@@ -2259,30 +2269,60 @@ static void astfit_v2_search(double* t_ast_yr, double* psi, double *plx_factor, 
     results[2] = best_x[2];
     results[3] = best_chi2;
 
+    if (runner_up) {
+        runner_up[0] = runner_up[1] = runner_up[2] = NAN; runner_up[3] = INFINITY;
+        qsort(ends, n_ends, sizeof(AstfitSeed), compare_astfit_seed);
+        int tries = 0;
+        for (int i = 0; i < n_ends && tries < ASTFIT_V2_RUNNER_UP_TRIES && isfinite(best_chi2); i++) {
+            if (fabs(log(ends[i].period / best_x[0])) <= ASTFIT_V2_RUNNER_UP_DLNP) continue;
+            if (ends[i].chi2 >= runner_up[3]) break;   /* sorted: nothing later can improve on an accepted runner-up */
+            tries++;
+            double x[3] = {ends[i].period, ends[i].phi_p, ends[i].ecc};
+            double chi2 = ends[i].chi2;
+            if (full_phase) {
+                double xp[3] = {x[0], x[1], x[2]};
+                double c = hk_nelder_mead(w, L, U, xp, 0.1 * ASTFIT_V2_STEP_SCALE, ASTFIT_V2_FINAL_MAX_ITER, ASTFIT_V2_FINAL_FSPREAD_TOL, ASTFIT_V2_FINAL_XSPREAD_TOL);
+                if (c < chi2) {
+                    if (fabs(log(xp[0] / best_x[0])) <= ASTFIT_V2_RUNNER_UP_DLNP) continue;   /* same minimum as the best */
+                    chi2 = c; memcpy(x, xp, sizeof x);
+                }
+            }
+            if (chi2 < runner_up[3]) { runner_up[0] = x[0]; runner_up[1] = x[1]; runner_up[2] = x[2]; runner_up[3] = chi2; }
+        }
+        free(ends);
+    }
+
     free(grid_P); free(grid_chi2); free(minima); free(seeds); free(ecc_seeds);
     astfit_workspace_free(w);
 }
 
 void run_astfit_periodogram_multistart_v2(double* t_ast_yr, double* psi, double *plx_factor, double* ast_obs, double* ast_err, double* L, double* U, double* results, int n_obs, int reject_outlier) {
-    astfit_v2_search(t_ast_yr, psi, plx_factor, ast_obs, ast_err, L, U, results, n_obs, reject_outlier, 1, 1);
+    astfit_v2_search(t_ast_yr, psi, plx_factor, ast_obs, ast_err, L, U, results, n_obs, reject_outlier, 1, 1, NULL);
+}
+
+/* The same search, also returning the best solution at a different period. results has 8 elements:
+   P, phi_p, e, chi2 of the best solution (identical to run_astfit_periodogram_multistart_v2), then P, phi_p, e, chi2
+   of the runner-up (see astfit_v2_search). chi2_runner_up - chi2 measures how well the period is determined. */
+void run_astfit_periodogram_multistart_v2_runner_up(double* t_ast_yr, double* psi, double *plx_factor, double* ast_obs, double* ast_err, double* L, double* U, double* results, int n_obs, int reject_outlier) {
+    astfit_v2_search(t_ast_yr, psi, plx_factor, ast_obs, ast_err, L, U, results, n_obs, reject_outlier, 1, 1, results + 4);
 }
 
 /* The same search with Nelder-Mead from every start (12 circular + 24 eccentric) instead of Levenberg-Marquardt
    from 8 + 12 (the behaviour before Levenberg-Marquardt was added); kept for testing. */
 void run_astfit_periodogram_multistart_v2_nm(double* t_ast_yr, double* psi, double *plx_factor, double* ast_obs, double* ast_err, double* L, double* U, double* results, int n_obs, int reject_outlier) {
-    astfit_v2_search(t_ast_yr, psi, plx_factor, ast_obs, ast_err, L, U, results, n_obs, reject_outlier, 1, 0);
+    astfit_v2_search(t_ast_yr, psi, plx_factor, ast_obs, ast_err, L, U, results, n_obs, reject_outlier, 1, 0, NULL);
 }
 
 /* The same search with the Levenberg-Marquardt Jacobian taken by forward differences at every step (the behaviour
    before the analytic Jacobian was added); kept for testing. */
 void run_astfit_periodogram_multistart_v2_fdjac(double* t_ast_yr, double* psi, double *plx_factor, double* ast_obs, double* ast_err, double* L, double* U, double* results, int n_obs, int reject_outlier) {
-    astfit_v2_search(t_ast_yr, psi, plx_factor, ast_obs, ast_err, L, U, results, n_obs, reject_outlier, 1, 2);
+    astfit_v2_search(t_ast_yr, psi, plx_factor, ast_obs, ast_err, L, U, results, n_obs, reject_outlier, 1, 2, NULL);
 }
 
 /* The same search with every eccentric-grid cell scored by the exact chi2 (the behaviour before the
    approximate grid scoring was added); kept for testing. */
 void run_astfit_periodogram_multistart_v2_exactgrid(double* t_ast_yr, double* psi, double *plx_factor, double* ast_obs, double* ast_err, double* L, double* U, double* results, int n_obs, int reject_outlier) {
-    astfit_v2_search(t_ast_yr, psi, plx_factor, ast_obs, ast_err, L, U, results, n_obs, reject_outlier, 0, 0);
+    astfit_v2_search(t_ast_yr, psi, plx_factor, ast_obs, ast_err, L, U, results, n_obs, reject_outlier, 0, 0, NULL);
 }
 
 /* ------------- outlier clipping with restoration around the v2 search -------------
