@@ -21,5 +21,6 @@ from .epochs import (RECIPE, REFERENCE_JD, JD_FIRST, JD_LAST, reduce_transit, re
                      download_epoch_astrometry, query_gaia_source)
 from .uncertainties import epoch_error_scale, k_for_fit, formal_epoch_error, epoch_error  # noqa: F401
 from .catalog import (fit_catalog_solution, fit_source, fit_and_cut, fit_orbit, triage, jackknife, flag_bits,  # noqa: F401
-                      fill_parallax_bias, mass_function, CHI2NU5_MIN, SCAN_WINDOWS)
+                      fill_parallax_bias, mass_function, CHI2NU5_MIN, SCAN_WINDOWS,
+                      campbell_elements, CAMPBELL_NAMES, THETA_NAMES)
 from .mock import dr4_epochs, predict_epoch_astrometry, accepted_fraction, thiele_innes, model_al  # noqa: F401

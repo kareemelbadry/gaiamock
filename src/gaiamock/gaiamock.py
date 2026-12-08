@@ -1071,7 +1071,7 @@ def plot_residuals_7par(t_ast_yr, psi, plx_factor, ast_obs, ast_err, theta_array
     ax[1].set_ylabel('residual (7 par)', fontsize=20)
 
     
-def get_uncertainties_at_best_fit_binary_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, p0, c_funcs, binned=True, reject_outlier=False, parallax_priors = (None, -1), eccentricity_priors = (None, -1), nss_statistics='ccd'):
+def get_uncertainties_at_best_fit_binary_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, p0, c_funcs, binned=True, reject_outlier=False, parallax_priors = (None, -1), eccentricity_priors = (None, -1), nss_statistics='ccd', return_covariance=False):
     '''
     This function calculates the Hessian matrix, approximated from the Jacobian, at a coordinate in 12-dimensional parameter space p0. 
     p0 = (ra_offset, dec_offset, parallax, pmra, pmdec, period, ecc, phi_p, A, B, F, G)
@@ -1088,6 +1088,9 @@ def get_uncertainties_at_best_fit_binary_solution(t_ast_yr, psi, plx_factor, ast
 
     The uncertainties are inflated according to the goodness of fit. binned and nss_statistics ("ccd" or "transit") set
     how; see use_transit_level_statistics().
+
+    If return_covariance is True, the 12 x 12 covariance matrix of p0 (inflated in the same way, so that the square roots of
+    its diagonal are the uncertainties) is returned as a fifth value; it is NaN where the uncertainties cannot be computed.
 
     '''
     
@@ -1130,6 +1133,8 @@ def get_uncertainties_at_best_fit_binary_solution(t_ast_yr, psi, plx_factor, ast
     except np.linalg.LinAlgError:
         uncertainties = np.ones(len(p0))*1000
         a0, sigma_a0, inc_deg = 0.01, 100, 0
+        if return_covariance:
+            return uncertainties, a0, sigma_a0, inc_deg, np.full((len(p0), len(p0)), np.nan)
         return uncertainties, a0, sigma_a0, inc_deg
     
 
@@ -1177,7 +1182,10 @@ def get_uncertainties_at_best_fit_binary_solution(t_ast_yr, psi, plx_factor, ast
     else:
         uncertainties = np.ones(len(p0))*1000
         a0, sigma_a0, inc_deg = 0.01, 100, 0
-    
+        cc = np.nan
+
+    if return_covariance:
+        return uncertainties, a0, sigma_a0, inc_deg, cov_x * cc**2
     return uncertainties, a0, sigma_a0, inc_deg
 
 

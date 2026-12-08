@@ -96,3 +96,26 @@ def test_parallax_bias_fill():
     b, filled = D4.fill_parallax_bias(np.nan, 15., 1.)
     assert filled and -0.2 < b < 0.1
     assert D4.fill_parallax_bias(np.nan, np.nan, np.nan)[1]
+
+
+def test_thiele_innes_jacobian():
+    from gaiamock.dr4.catalog import thiele_innes_jacobian
+    x = np.array([1.3, 0.7, 2.0, 1.1]); h = 1e-6
+    num = np.array([(np.array(D4.thiele_innes(*(x + h * np.eye(4)[j]))) - np.array(D4.thiele_innes(*(x - h * np.eye(4)[j])))) / (2 * h) for j in range(4)]).T
+    np.testing.assert_allclose(thiele_innes_jacobian(*x), num, rtol=1e-6, atol=1e-9)
+
+
+def test_covariance_and_campbell():
+    t, psi, pf = _epochs()
+    d = D4.predict_epoch_astrometry(0., 0., 15., 1.0, parallax=3., pmra=5., pmdec=-2., period=250., ecc=0.3, Tp=40., a0_mas=1.5,
+                                    inc=1.0, Omega=0.4, omega=2.2, epochs=(t, psi, pf), rng=3)
+    r = D4.fit_catalog_solution(d['t_ast_yr'], d['psi'], d['plx_factor'], d['ast_obs'], d['ast_err'], 15., 1.0, -0.03, source_id=1)
+    sig = np.sqrt(np.diag(r['covariance']))
+    pub = [r[c] for c in ('sigma_parallax_mas', 'sigma_period_days', 'sigma_eccentricity', 'sigma_phi_peri_rad', 'sigma_A_mas', 'sigma_B_mas',
+                          'sigma_F_mas', 'sigma_G_mas')]
+    np.testing.assert_allclose(sig[[2, 5, 6, 7, 8, 9, 10, 11]], pub, rtol=1e-10)
+    vals, cov = D4.campbell_elements(r['parameters'], r['covariance'])
+    A, B, F, G = D4.thiele_innes(vals[8], *np.radians(vals[9:12]))
+    np.testing.assert_allclose([A, B, F, G], r['parameters'][8:], rtol=1e-8, atol=1e-10)
+    assert abs(vals[9] - r['inclination_deg']) < 1e-6 and abs(np.sqrt(cov[8, 8]) / r['sigma_a0_mas'] - 1) < 1e-6
+    assert abs(np.degrees(1.0) - vals[9]) < 5 * np.sqrt(cov[9, 9]) and abs(40. - vals[7]) < 5 * np.sqrt(cov[7, 7])

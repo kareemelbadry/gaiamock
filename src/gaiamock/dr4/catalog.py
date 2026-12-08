@@ -98,6 +98,48 @@ def mass_function(a0_mas, period_days, parallax_mas):
     return out.item() if not np.ndim(out) else out
 
 
+CAMPBELL_NAMES = ['ra_offset_mas', 'dec_offset_mas', 'parallax_fitted_mas', 'pmra_masyr', 'pmdec_masyr', 'period_days', 'eccentricity',
+                  't_periastron_days', 'a0_mas', 'inclination_deg', 'pos_ascending_node_deg', 'arg_periastron_deg']
+
+
+def thiele_innes_jacobian(a0, inc, Omega, omega):
+    '''d(A, B, F, G) / d(a0, inc, Omega, omega) [angles in rad], for gaiamock's convention of the Thiele-Innes elements'''
+    cw, sw, cO, sO, ci, si = np.cos(omega), np.sin(omega), np.cos(Omega), np.sin(Omega), np.cos(inc), np.sin(inc)
+    A, B = cw * cO - sw * sO * ci, cw * sO + sw * cO * ci
+    F, G = -(sw * cO + cw * sO * ci), -(sw * sO - cw * cO * ci)
+    return np.array([[A, a0 * sw * sO * si, a0 * (-cw * sO - sw * cO * ci), a0 * (-sw * cO - cw * sO * ci)],
+                     [B, -a0 * sw * cO * si, a0 * (cw * cO - sw * sO * ci), a0 * (-sw * sO + cw * cO * ci)],
+                     [F, a0 * cw * sO * si, -a0 * (-sw * sO + cw * cO * ci), -a0 * (cw * cO - sw * sO * ci)],
+                     [G, -a0 * cw * cO * si, -a0 * (sw * cO + cw * sO * ci), -a0 * (cw * sO + sw * cO * ci)]])
+
+
+def campbell_elements(theta, covariance=None):
+    '''
+    Campbell elements of a solution theta = (ra_offset, dec_offset, parallax, pmra, pmdec, P, e, phi_p, A, B, F, G), as in the DR4
+    nss_two_body_orbit table, and their covariance by linear propagation of the covariance of theta.
+    Returns (values, covariance) for CAMPBELL_NAMES: the five single-star parameters, P [d], e, the time of periastron
+    t_periastron [d from J2017.5, in 0-P], the photocenter semimajor axis a0 [mas], and the inclination, position angle of the
+    ascending node (0-180 deg) and argument of periastron (0-360 deg) [deg].
+    At the best fit, the propagated covariance equals that of a final fit in Campbell elements (the model is the same; only the
+    parameterization differs). It is ill-conditioned for nearly circular orbits (argument of periastron and t_periastron
+    degenerate) and nearly face-on orbits (node and argument of periastron degenerate).
+    '''
+    theta = np.asarray(theta, float)
+    a0, Om, om, inc = gm.get_Campbell_elements(*theta[8:12])
+    P, phi = theta[5], theta[7] % (2 * np.pi)
+    vals = np.r_[theta[:7], phi * P / (2 * np.pi), a0, np.degrees(inc), np.degrees(Om), np.degrees(om)]
+    if covariance is None:
+        return vals, None
+    M = np.zeros((12, 12)); M[:7, :7] = np.eye(7)
+    M[7, 5], M[7, 7] = phi / (2 * np.pi), P / (2 * np.pi)                   # t_periastron = phi_p P / (2 pi)
+    D = thiele_innes_jacobian(a0, inc, Om, om)
+    try:
+        M[8:, 8:] = np.diag([1., 180 / np.pi, 180 / np.pi, 180 / np.pi]) @ np.linalg.inv(D)
+    except np.linalg.LinAlgError:
+        return vals, np.full((12, 12), np.nan)
+    return vals, M @ np.asarray(covariance, float) @ M.T
+
+
 def runner_up(t, psi, pf, y, e, pmin):
     '''the v2 period search over [pmin, 1e4] d, also returning the best solution at a period more than 5% from the best:
     (P, phi, e, chi2) of the best, then of the runner-up'''
@@ -171,6 +213,9 @@ def fit_orbit(t, psi, pf, y, e, k, parallax_bias_mas, pmin):
                                 'mass_function_msun', 'mass_function_uncorrected_msun']:
         out.setdefault(name, np.nan)
     out.update(search_boundary=False, uncertainty_valid=False, n_clipped=0., clipped_epochs='')
+    out.update(covariance=np.full((12, 12), np.nan), covariance_campbell=np.full((12, 12), np.nan), t_periastron_days=np.nan,
+               sigma_t_periastron_days=np.nan, sigma_inclination_deg=np.nan, pos_ascending_node_deg=np.nan, sigma_pos_ascending_node_deg=np.nan,
+               arg_periastron_deg=np.nan, sigma_arg_periastron_deg=np.nan)
     keep = None
     try:
         assert all(np.isfinite(a).all() for a in (t, psi, pf, y, e)) and np.all(e > 0)
@@ -205,6 +250,15 @@ def fit_orbit(t, psi, pf, y, e, k, parallax_bias_mas, pmin):
         a0 = float(gm.get_Campbell_elements(*theta[8:12])[0])
         errors_ok = np.isfinite(res[[1, 3, 5, 7, 9, 11, 13, 15, 18]]).all() and np.all(res[[1, 3, 5, 7, 9, 11, 13, 15, 18]] > 0)
         errors_ok = bool(errors_ok and np.isclose(a0, res[17], rtol=1e-7, atol=1e-9))
+        # the covariance behind the uncertainties (the cascade's settings: binned, CCD-level statistics); its diagonal gives res[1::2]
+        cov = gm.get_uncertainties_at_best_fit_binary_solution(t, psi, pf, y, e, theta, C, binned=OPTIONS['binned'], reject_outlier=False,
+                                                               return_covariance=True)[4]
+        out['covariance'] = cov
+        cvals, ccov = campbell_elements(theta, cov)
+        sc = np.sqrt(np.diag(ccov)) if np.all(np.isfinite(ccov)) else np.full(12, np.nan)
+        out.update(t_periastron_days=float(cvals[7]), sigma_t_periastron_days=float(sc[7]), sigma_inclination_deg=float(sc[9]),
+                   pos_ascending_node_deg=float(cvals[10]), sigma_pos_ascending_node_deg=float(sc[10]),
+                   arg_periastron_deg=float(cvals[11]), sigma_arg_periastron_deg=float(sc[11]), covariance_campbell=ccov)
         out.update(status='orbital' if errors_ok else 'orbital_uncertainty_invalid', parameters=theta, a0_mas=a0,
                    chi2_orbit=float(chi), reduced_chi2_orbit=float(chi / (len(y) - 12)),
                    max_abs_residual_sigma=float(np.max(np.abs(residual))), wrms_mas=float(np.sqrt(chi / np.sum(1 / e ** 2))),
@@ -316,8 +370,13 @@ def fit_catalog_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, phot_g_mea
 
     Main keys: status, in_catalog (= first_pass and rule_A), first_pass, rule_A, period_days, eccentricity, a0_mas,
     a0_over_error, parallax_fitted_mas, parallax_over_error, parallax_bias_mas, parallax_corrected_mas, mass_function_msun,
-    flag_bits, flag, plus every column of the catalog that depends on the fit (see the catalog README), and 'parameters'
-    (ra_offset, dec_offset, parallax, pmra, pmdec, P, e, phi_p, A, B, F, G), 'keep' (the epochs used after clipping).
+    flag_bits, flag, plus every column of the catalog that depends on the fit (see the catalog README), and
+      parameters           the 12 fitted parameters THETA_NAMES (ra_offset, dec_offset, parallax, pmra, pmdec, P, e, phi_p, A, B, F, G)
+      covariance           their 12 x 12 covariance; the uncertainties sigma_* are the square roots of its diagonal. Like them it is
+                           the Gauss-Newton covariance, inflated according to the goodness of fit (gaiamock's NSS-like factor)
+      Campbell elements    t_periastron_days, inclination_deg, pos_ascending_node_deg, arg_periastron_deg and their sigma_*, and
+                           covariance_campbell for CAMPBELL_NAMES (angles in degrees); see campbell_elements()
+      keep                 the epochs used after clipping
     '''
     start = time.process_time()
     arr = [np.ascontiguousarray(np.asarray(a, float)) for a in (t_ast_yr, psi, plx_factor, ast_obs, ast_err)]
