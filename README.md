@@ -53,13 +53,27 @@ If you already downloaded the data for an older version of gaiamock, you don't n
 - if you installed from your existing clone with `pip install -e .`, the healpix_scans/ directory (and healpix_16_med_ruwe.npz) at the top of the clone, where older versions of these instructions put them, is still found automatically.
 - otherwise, set `GAIAMOCK_DATA_DIR=/path/to/old/gaiamock` (the directory containing healpix_scans/), or move healpix_scans/ into ~/.gaiamock.
 
-(4) You are ready to go! Some basic functionality is demonstrated in the [demo notebook](docs/demo.ipynb). The [orbit-fitting tutorial](docs/orbit_fitting_tutorial.ipynb) walks through fitting mock epoch astrometry and comparing optimizers. Orbit fitting defaults to `periodogram_multistart_v2`; pass `optimizer="periodogram_multistart"` to use the previous search. You can check that everything works with `pip install -e ".[test]"` and then `pytest`.
-
-A simple bash submission script to run on a cluster is provided in docs/example_bash_submission.py. That reproduces Fig 13 of the paper. 
+(4) You are ready to go! Some basic functionality is demonstrated in the [demo notebook](docs/demo.ipynb). The [orbit-fitting tutorial](docs/orbit_fitting_tutorial.ipynb) walks through fitting mock epoch astrometry and comparing optimizers. Orbit fitting defaults to `periodogram_multistart_v2`; pass `optimizer="periodogram_multistart"` to use the previous search. To fit real Gaia DR4 epoch astrometry, or to simulate it, see [the DR4 section](#gaia-dr4-epoch-astrometry-and-the-astrometric-orbit-catalog), the [DR4 example notebook](docs/dr4_catalog_example.ipynb) and the [DR4 simulation demo](docs/dr4_simulation_demo.ipynb). You can check that everything works with `pip install -e ".[test]"` and then `pytest`.
 
 This code is regularly updated and includes functionality beyond what is shown in the demo. If you have questions, or if you spot a bug, please contact me at kelbadry@caltech.edu. 
 
 The release distribution is licensed under GPL-3.0-or-later because it links to GNU GSL. The original MIT notice for gaiamock-authored source is retained. Each official wheel includes the complete corresponding source for gaiamock and its bundled GSL in `gaiamock/_sources/`. See [THIRD_PARTY_NOTICES](https://github.com/kareemelbadry/gaiamock/blob/main/THIRD_PARTY_NOTICES) for license details and rebuild instructions.
+
+# Gaia DR4: epoch astrometry and the astrometric orbit catalog
+
+The `gaiamock.dr4` subpackage is the code that produced the Gaia DR4 astrometric orbit catalog (El-Badry et al., in prep.). Install it with `pip install "gaiamock[dr4]"` (this adds astroquery, for the downloads). It can:
+
+- **reduce real data** (`gaiamock.dr4.epochs`): download the CCD-level DR4 epoch astrometry of a source from the ESA archive, and reduce it to one along-scan position per field-of-view transit with the catalog's filters. Blended and multipeak transits are rejected. Only the AF CCDs used by AGIS are kept, minus those with `ccd_proc_flags & 0x50` and those more than 5 sigma from the transit median. The rest are averaged with inverse-variance weights.
+- **rescale the uncertainties** (`gaiamock.dr4.uncertainties`): `epoch_error_scale(G, bp_rp)` gives the factor k by which the formal epoch uncertainties must be multiplied, measured from DR4 as the square root of the 41st percentile of the five-parameter reduced chi2 in 0.1 x 0.1 mag cells of G and BP-RP. `formal_epoch_error(G, bp_rp)` gives the typical formal epoch uncertainty of DR4 sources.
+- **fit like the catalog** (`gaiamock.dr4.fit_catalog_solution`, or `fit_source(source_id)` to download, reduce and fit one source). This runs the triage and the orbit fit with outlier clipping and per-source `P_min`. It then applies the first-pass cuts, the scan-angle test, the alternate-period search and the catalog rule. Finally it does the posterior sampling of long-period orbits, the jackknife, the parallax zero point and the flag bits. It returns the catalog columns. It also returns the full covariance matrix of the 12 fitted parameters, and the Campbell elements (time of periastron, inclination, node, argument of periastron) with their covariance, as in the DR4 `nss_two_body_orbit` table.
+- **simulate DR4 epoch astrometry** (`gaiamock.dr4.predict_epoch_astrometry`, `dr4_epochs`):
+  - epochs from the scanning law, within the span of the published DR4 epoch astrometry (JD 2456941.6 to 2458869.42), thinned by the measured fraction of predicted transits that become accepted epochs;
+  - G- and color-dependent formal uncertainties, with noise k(G, BP-RP) times larger;
+  - output in the same form as real data, so that simulated sources can be fit with `fit_catalog_solution`.
+
+The [DR4 example notebook](docs/dr4_catalog_example.ipynb) downloads the epoch astrometry of Gaia BH1, fits it, compares the result with its row in the catalog, and fits simulated data for the same source. The [DR4 simulation demo](docs/dr4_simulation_demo.ipynb) shows the DR4 epoch uncertainties, simulates and fits sources, and goes through the catalog's cuts and flags one at a time. It ends with a detection probability against distance.
+
+**Reproducing the catalog exactly.** The catalog was computed on x86-64 Linux with the library built with `GAIAMOCK_CFLAGS="-O3 -march=x86-64-v3"` (see "Faster builds" above). With that build, this code reproduces the catalog fits of 423 test sources exactly, apart from the float32 storage of some catalog columns. Floating-point rounding depends on the platform and compiler flags, and the orbit search and the posterior sampling propagate it. On other builds (we tested Apple silicon with the default flags), catalog membership, cuts, flags and jackknife fractions are identical for all 423 sources. Best-fit values agree to about 1e-7, and Hessian uncertainties and long-period posterior percentiles to about 1%.
 
 # A modified version to predict RUWE more reliably for small orbits and single stars
 

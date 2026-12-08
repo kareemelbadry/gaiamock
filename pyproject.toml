@@ -32,8 +32,9 @@ classifiers = [
 
 [project.optional-dependencies]
 mcmc = ["emcee", "scipy"]   # mcmc_fit_with_* functions
+dr4 = ["astroquery"]        # gaiamock.dr4: download DR4 epoch astrometry from the ESA archive
 dust = ["mwdust"]           # simulate_many_realizations_* with do_dust=True
-all = ["gaiamock[mcmc,dust]"]
+all = ["gaiamock[mcmc,dust,dr4]"]
 test = ["pytest"]
 
 [project.scripts]
@@ -45,13 +46,14 @@ Issues = "https://github.com/kareemelbadry/gaiamock/issues"
 
 [tool.setuptools]
 package-dir = { "" = "src" }
-packages = ["gaiamock"]
+packages = ["gaiamock", "gaiamock.dr4"]
 
 [tool.setuptools.exclude-package-data]
 gaiamock = ["*.c"]
 
 [tool.setuptools.package-data]
 gaiamock = ["_sources/*.tar.gz"]
+"gaiamock.dr4" = ["data/*.csv"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

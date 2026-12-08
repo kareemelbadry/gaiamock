@@ -1,0 +1,438 @@
+'''
+The orbit fit and the cuts and flags of the Gaia DR4 astrometric orbit catalog (El-Badry et al., in prep.), for one source.
+
+fit_catalog_solution() takes the epoch astrometry of a source (gaiamock.dr4.epochs, formal errors) and its G, BP-RP and
+tentative_parallax_bias from DR4 gaia_source, and returns the catalog columns:
+
+  1 coverage and triage: >= 13 epochs in >= 12 visibility periods (groups separated by > 4 d), and chi2_nu of the
+    five-parameter solution > 1.30 with the rescaled errors k(G, BP-RP) x formal (otherwise no orbit is fitted);
+  2 the orbit: gaiamock.fit_full_astrometric_cascade with the periodogram_multistart_v2 optimizer, outlier clipping of up to
+    3 epochs at 4 sigma, and P_min = 1 d if the five-parameter parallax (minus the bias) is > 1000/300 mas with
+    parallax/error > 5, else 10 d (the search runs to 10^4 d);
+  3 first-pass cuts: a0/sigma_a0 > 5, parallax/sigma > 5, chi2_orbit/(N - 12) < 1.5, valid uncertainties, not at the edge of
+    the search (P_orb <= 1.0001 P_min, P_orb >= 9999 d, e >= 0.9899);
+  4 the scan-angle test (scan_test.py) and the alternate (runner-up) period search; the catalog rule (rules.py, rule A):
+    P <= 1000 d: dBIC >= 10 and dBIC + Delta chi2_alt >= 90; P > 1000 d: dBIC_h3 >= 10; Delta chi2_alt >= 5 when the runner-up
+    is a distinct period;
+  5 for catalog solutions with P > 1000 d, posterior sampling (long_period.py) and the long-period flag;
+  6 the parallax zero point (filled where DR4 gives none), f_M, and the flag bits (flag_bits()).
+
+Every step uses the kept epochs after clipping, except the triage. The result is in_catalog = first_pass and rule_A.
+The functions reproduce the production code used for the catalog (fits_v3, provenance c5ab4f314c6711b4) line by line.
+'''
+import os
+import time
+
+import numpy as np
+
+from .. import gaiamock as gm
+from . import long_period as LP
+from . import rules
+from . import scan_test as sas
+from .uncertainties import k_for_fit, read_table
+
+CHI2NU5_MIN = 1.30                   # triage: fit an orbit if chi2_nu of the five-parameter solution exceeds this
+PLX_PMIN1, PLX_SNR_PMIN1 = 1000.0 / 300.0, 5.0      # P_min = 1 d inside 300 pc (five-parameter parallax), else 10 d
+OPTIONS = dict(verbose=False, show_residuals=False, binned=True, ruwe_min=0.0, skip_acceleration=True,
+               optimizer='periodogram_multistart_v2', reject_outlier='clip', clip_sigma=4.0, max_clipped=3, return_mask=True)
+SCAN_WINDOWS = [(31.2, 31.8), (90.0, 92.7), (95.4, 96.8), (181.2, 184.6)]   # flag bit 8: 63 d/2, 1 yr/4, 1/(3.8/yr), 1 yr/2
+JACK_FRAC_MIN, JACK_DLOGP = 0.7, 0.05
+RESULT_NAMES = ['parallax_fitted_mas', 'sigma_parallax_mas', 'A_mas', 'sigma_A_mas', 'B_mas', 'sigma_B_mas', 'F_mas', 'sigma_F_mas',
+                'G_mas', 'sigma_G_mas', 'period_days', 'sigma_period_days', 'phi_peri_rad', 'sigma_phi_peri_rad', 'eccentricity',
+                'sigma_eccentricity', 'inclination_deg', 'a0_mas', 'sigma_a0_mas', 'visibility_periods', 'n_epochs',
+                'F2_gaiamock_binned', 'ruwe5_gaiamock_binned']
+THETA_NAMES = ['ra_offset_mas', 'dec_offset_mas', 'parallax_fitted_mas', 'pmra_masyr', 'pmdec_masyr', 'period_days', 'eccentricity',
+               'phi_peri_rad', 'A_mas', 'B_mas', 'F_mas', 'G_mas']
+_C = None
+
+
+def c_funcs():
+    global _C
+    if _C is None:
+        _C = gm.read_in_C_functions()
+        if not hasattr(_C, 'run_astfit_periodogram_multistart_v2_runner_up'):
+            raise RuntimeError('the compiled gaiamock library has no runner-up search; rebuild gaiamock from this version')
+    return _C
+
+
+def _vp(x):
+    import ctypes
+    return ctypes.c_void_p(x.ctypes.data)
+
+
+# ------------------------------------------------------------------------------------------------- small pieces
+def visibility_periods(t_ast_yr):
+    '''number of groups of epochs separated by gaps of more than 4 d'''
+    return int(np.sum(np.diff(t_ast_yr * 365.25) > 4) + 1) if len(t_ast_yr) else 0
+
+
+def triage(t, psi, pf, y, e):
+    '''(N_ep, visibility periods, chi2_nu of the five-parameter solution); e are the rescaled errors'''
+    n = len(y); vis = visibility_periods(t)
+    if n < 13 or vis < 12:
+        return n, vis, np.nan
+    X = np.column_stack([np.sin(psi), t * np.sin(psi), np.cos(psi), t * np.cos(psi), pf]) / e[:, None]; r = y / e
+    r = r - X @ np.linalg.lstsq(X, r, rcond=None)[0]
+    return n, vis, float(r @ r / (n - 5))
+
+
+def five_param(t, psi, pf, y, e):
+    '''parallax and its uncertainty from the five-parameter solution (e: rescaled errors)'''
+    if len(y) < 6:
+        return np.nan, np.nan
+    X = np.column_stack([np.sin(psi), t * np.sin(psi), np.cos(psi), t * np.cos(psi), pf]) / e[:, None]
+    try:
+        C = np.linalg.inv(X.T @ X); mu = C @ (X.T @ (y / e))
+        return float(mu[4]), float(np.sqrt(C[4, 4]))
+    except np.linalg.LinAlgError:
+        return np.nan, np.nan
+
+
+def mass_function(a0_mas, period_days, parallax_mas):
+    '''f_M = (a0 / parallax)^3 / (P / yr)^2 [Msun], NaN for a nonpositive parallax'''
+    a, p, plx = np.broadcast_arrays(np.asarray(a0_mas, float), np.asarray(period_days, float), np.asarray(parallax_mas, float))
+    valid = np.isfinite(a) & np.isfinite(p) & np.isfinite(plx) & (a >= 0) & (p > 0) & (plx > 0)
+    with np.errstate(divide='ignore', invalid='ignore', over='ignore'):
+        out = np.where(valid, (a / plx)**3 / (p / 365.25)**2, np.nan)
+    out = np.where(np.isfinite(out), out, np.nan)
+    return out.item() if not np.ndim(out) else out
+
+
+CAMPBELL_NAMES = ['ra_offset_mas', 'dec_offset_mas', 'parallax_fitted_mas', 'pmra_masyr', 'pmdec_masyr', 'period_days', 'eccentricity',
+                  't_periastron_days', 'a0_mas', 'inclination_deg', 'pos_ascending_node_deg', 'arg_periastron_deg']
+
+
+def thiele_innes_jacobian(a0, inc, Omega, omega):
+    '''d(A, B, F, G) / d(a0, inc, Omega, omega) [angles in rad], for gaiamock's convention of the Thiele-Innes elements'''
+    cw, sw, cO, sO, ci, si = np.cos(omega), np.sin(omega), np.cos(Omega), np.sin(Omega), np.cos(inc), np.sin(inc)
+    A, B = cw * cO - sw * sO * ci, cw * sO + sw * cO * ci
+    F, G = -(sw * cO + cw * sO * ci), -(sw * sO - cw * cO * ci)
+    return np.array([[A, a0 * sw * sO * si, a0 * (-cw * sO - sw * cO * ci), a0 * (-sw * cO - cw * sO * ci)],
+                     [B, -a0 * sw * cO * si, a0 * (cw * cO - sw * sO * ci), a0 * (-sw * sO + cw * cO * ci)],
+                     [F, a0 * cw * sO * si, -a0 * (-sw * sO + cw * cO * ci), -a0 * (cw * cO - sw * sO * ci)],
+                     [G, -a0 * cw * cO * si, -a0 * (sw * cO + cw * sO * ci), -a0 * (cw * sO + sw * cO * ci)]])
+
+
+def campbell_elements(theta, covariance=None):
+    '''
+    Campbell elements of a solution theta = (ra_offset, dec_offset, parallax, pmra, pmdec, P, e, phi_p, A, B, F, G), as in the DR4
+    nss_two_body_orbit table, and their covariance by linear propagation of the covariance of theta.
+    Returns (values, covariance) for CAMPBELL_NAMES: the five single-star parameters, P [d], e, the time of periastron
+    t_periastron [d from J2017.5, in 0-P], the photocenter semimajor axis a0 [mas], and the inclination, position angle of the
+    ascending node (0-180 deg) and argument of periastron (0-360 deg) [deg].
+    At the best fit, the propagated covariance equals that of a final fit in Campbell elements (the model is the same; only the
+    parameterization differs). It is ill-conditioned for nearly circular orbits (argument of periastron and t_periastron
+    degenerate) and nearly face-on orbits (node and argument of periastron degenerate).
+    '''
+    theta = np.asarray(theta, float)
+    a0, Om, om, inc = gm.get_Campbell_elements(*theta[8:12])
+    P, phi = theta[5], theta[7] % (2 * np.pi)
+    vals = np.r_[theta[:7], phi * P / (2 * np.pi), a0, np.degrees(inc), np.degrees(Om), np.degrees(om)]
+    if covariance is None:
+        return vals, None
+    M = np.zeros((12, 12)); M[:7, :7] = np.eye(7)
+    M[7, 5], M[7, 7] = phi / (2 * np.pi), P / (2 * np.pi)                   # t_periastron = phi_p P / (2 pi)
+    D = thiele_innes_jacobian(a0, inc, Om, om)
+    try:
+        M[8:, 8:] = np.diag([1., 180 / np.pi, 180 / np.pi, 180 / np.pi]) @ np.linalg.inv(D)
+    except np.linalg.LinAlgError:
+        return vals, np.full((12, 12), np.nan)
+    return vals, M @ np.asarray(covariance, float) @ M.T
+
+
+def runner_up(t, psi, pf, y, e, pmin):
+    '''the v2 period search over [pmin, 1e4] d, also returning the best solution at a period more than 5% from the best:
+    (P, phi, e, chi2) of the best, then of the runner-up'''
+    import ctypes
+    a = [np.ascontiguousarray(x, dtype=float) for x in (t, psi, pf, y, e)]
+    out = np.full(8, np.nan); Lo = np.array([pmin, 0., 0.]); Up = np.array([1e4, 2 * np.pi, .99])
+    c_funcs().run_astfit_periodogram_multistart_v2_runner_up(*map(_vp, a), _vp(Lo), _vp(Up), _vp(out), ctypes.c_int(len(a[0])), ctypes.c_int(0))
+    return out
+
+
+def gap_of(P, chi2, ru_P, ru_chi2, ru_P2, ru_chi2_2):
+    '''Delta chi2_alt (chi2 of the best solution at a different period minus that of the adopted one) and its period'''
+    best = np.minimum(chi2, ru_chi2); sb = np.abs(np.log(ru_P / P)) <= .05
+    return np.where(sb, ru_chi2_2 - best, ru_chi2 - chi2), np.where(sb, ru_P2, ru_P)
+
+
+def long_search(t, psi, pf, y, e, P, chi2, fmin=1.5, pmax=2e4):
+    '''chi2 of the best orbit with P >= fmin x P_fit minus chi2 of the adopted orbit, and its period (a diagnostic)'''
+    import ctypes
+    if fmin * P >= pmax:
+        return np.nan, np.nan
+    a = [np.ascontiguousarray(x, float) for x in (t, psi, pf, y, e)]; out = np.full(8, np.nan)
+    L = np.array([fmin * P, 0., 0.]); U = np.array([pmax, 2 * np.pi, .99])
+    c_funcs().run_astfit_periodogram_multistart_v2(*map(_vp, a), _vp(L), _vp(U), _vp(out), ctypes.c_int(len(t)), ctypes.c_int(0))
+    return out[3] - chi2, out[0]
+
+
+def fill_parallax_bias(tentative_parallax_bias, phot_g_mean_mag, bp_rp):
+    '''
+    (bias, filled): the DR4 tentative_parallax_bias, or where DR4 gives none, the value the catalog adopts: the median bias of
+    catalog solutions in the same 0.25 x 0.25 mag cell of G and BP-RP (cells with >= 20 solutions), else in the same 0.25 mag
+    G bin, else the overall median.
+    '''
+    b = float(tentative_parallax_bias)
+    if np.isfinite(b):
+        return b, False
+    t = _bias_table()
+    G, c = float(phot_g_mean_mag), float(bp_rp)
+    gi = int(np.clip(np.floor(((G if np.isfinite(G) else 0.) - 5) / .25), 0, 70))
+    ci = int(np.clip(np.floor(((c if np.isfinite(c) else 0.) + .5) / .25), 0, 30))
+    if np.isfinite(G) and np.isfinite(c) and (gi, ci) in t['cell']:
+        return t['cell'][(gi, ci)], True
+    if np.isfinite(G) and gi in t['gbin']:
+        return t['gbin'][gi], True
+    return t['overall'], True
+
+
+_BIAS = None
+
+
+def _bias_table():
+    global _BIAS
+    if _BIAS is None:
+        r = read_table('parallax_bias_fill.csv')
+        _BIAS = dict(cell={(int(g), int(c)): v for k, g, c, v in zip(r['kind'], r['gi'], r['ci'], r['median_bias_mas']) if k == 1},
+                     gbin={int(g): v for k, g, v in zip(r['kind'], r['gi'], r['median_bias_mas']) if k == 2},
+                     overall=float(r['median_bias_mas'][r['kind'] == 3][0]))
+    return _BIAS
+
+
+# ------------------------------------------------------------------------------------------------- the orbit fit
+def fit_orbit(t, psi, pf, y, e, k, parallax_bias_mas, pmin):
+    '''
+    The 12-parameter orbit with outlier clipping (production fit_one_v3). e are the formal errors; they are multiplied by k.
+    Returns the result dict and the boolean mask of the kept epochs (None unless an orbit was fitted).
+    '''
+    e = e * k
+    out = dict(n_epochs=len(y), visibility_periods=visibility_periods(t), status='failed', parameters=np.full(12, np.nan))
+    out.update(sas.defaults())
+    for name in RESULT_NAMES + ['chi2_5', 'chi2_orbit', 'reduced_chi2_orbit', 'max_abs_residual_sigma', 'wrms_mas', 'parallax_corrected_mas',
+                                'mass_function_msun', 'mass_function_uncorrected_msun']:
+        out.setdefault(name, np.nan)
+    out.update(search_boundary=False, uncertainty_valid=False, n_clipped=0., clipped_epochs='')
+    out.update(covariance=np.full((12, 12), np.nan), covariance_campbell=np.full((12, 12), np.nan), t_periastron_days=np.nan,
+               sigma_t_periastron_days=np.nan, sigma_inclination_deg=np.nan, pos_ascending_node_deg=np.nan, sigma_pos_ascending_node_deg=np.nan,
+               arg_periastron_deg=np.nan, sigma_arg_periastron_deg=np.nan)
+    keep = None
+    try:
+        assert all(np.isfinite(a).all() for a in (t, psi, pf, y, e)) and np.all(e > 0)
+        if not len(y):
+            out.update(status='no_accepted_epochs'); return out, None
+        if len(y) < 13 or out['visibility_periods'] < 12:
+            out.update(status='insufficient_coverage'); return out, None
+        C = c_funcs()
+        res, keep = gm.fit_full_astrometric_cascade(t_ast_yr=t, psi=psi, plx_factor=pf, ast_obs=y, ast_err=e, c_funcs=C, P_min=pmin, **OPTIONS)
+        res = np.asarray(res, dtype=float); keep = np.asarray(keep, bool)
+        assert res.shape == (23,) and keep.shape == y.shape
+        out['n_clipped'] = float((~keep).sum()); out['clipped_epochs'] = ','.join(str(i) for i in np.flatnonzero(~keep))
+        t, psi, pf, y, e = t[keep], psi[keep], pf[keep], y[keep], e[keep]
+        args = dict(t_ast_yr=t, psi=psi, plx_factor=pf, ast_obs=y, ast_err=e, c_funcs=C)
+        design = np.column_stack([np.sin(psi), t * np.sin(psi), np.cos(psi), t * np.cos(psi), pf])
+        mu5 = np.linalg.lstsq(design / e[:, None], y / e, rcond=None)[0]
+        out['chi2_5'] = float(np.sum(((y - design @ mu5) / e) ** 2))
+        if res[0] == -1 and res[10] == -1:
+            out.update(status='single_star', ruwe5_gaiamock_binned=float(res[1]), parallax_fitted_mas=float(res[2]), sigma_parallax_mas=float(res[3]),
+                       parallax_corrected_mas=float(res[2] - parallax_bias_mas))
+            return out, keep
+        if np.all(res == 0):
+            out['status'] = 'insufficient_coverage'; return out, keep
+        if not (np.isfinite(res[[0, 2, 4, 6, 8, 10, 12, 14]]).all() and res[10] > 0):
+            raise ValueError('nonfinite or unexpected orbital return')
+        out.update({name: float(value) for name, value in zip(RESULT_NAMES, res)})
+        chi, mu = gm.get_astrometric_chi2(**args, P=res[10], phi_p=res[12], ecc=res[14], reject_outlier=False)
+        theta = np.array([mu[0], mu[2], mu[4], mu[1], mu[3], res[10], res[14], res[12], mu[7], mu[5], mu[8], mu[6]])
+        np.testing.assert_allclose(theta[[2, 8, 9, 10, 11]], res[[0, 2, 4, 6, 8]], rtol=1e-8, atol=1e-8)
+        residual = gm.get_astrometric_residuals_12par(**args, theta_array=theta, reject_outlier=False)
+        np.testing.assert_allclose(np.sum(residual ** 2), chi, rtol=1e-7, atol=1e-5)
+        a0 = float(gm.get_Campbell_elements(*theta[8:12])[0])
+        errors_ok = np.isfinite(res[[1, 3, 5, 7, 9, 11, 13, 15, 18]]).all() and np.all(res[[1, 3, 5, 7, 9, 11, 13, 15, 18]] > 0)
+        errors_ok = bool(errors_ok and np.isclose(a0, res[17], rtol=1e-7, atol=1e-9))
+        # the covariance behind the uncertainties (the cascade's settings: binned, CCD-level statistics); its diagonal gives res[1::2]
+        cov = gm.get_uncertainties_at_best_fit_binary_solution(t, psi, pf, y, e, theta, C, binned=OPTIONS['binned'], reject_outlier=False,
+                                                               return_covariance=True)[4]
+        out['covariance'] = cov
+        cvals, ccov = campbell_elements(theta, cov)
+        sc = np.sqrt(np.diag(ccov)) if np.all(np.isfinite(ccov)) else np.full(12, np.nan)
+        out.update(t_periastron_days=float(cvals[7]), sigma_t_periastron_days=float(sc[7]), sigma_inclination_deg=float(sc[9]),
+                   pos_ascending_node_deg=float(cvals[10]), sigma_pos_ascending_node_deg=float(sc[10]),
+                   arg_periastron_deg=float(cvals[11]), sigma_arg_periastron_deg=float(sc[11]), covariance_campbell=ccov)
+        out.update(status='orbital' if errors_ok else 'orbital_uncertainty_invalid', parameters=theta, a0_mas=a0,
+                   chi2_orbit=float(chi), reduced_chi2_orbit=float(chi / (len(y) - 12)),
+                   max_abs_residual_sigma=float(np.max(np.abs(residual))), wrms_mas=float(np.sqrt(chi / np.sum(1 / e ** 2))),
+                   parallax_corrected_mas=float(res[0] - parallax_bias_mas),
+                   mass_function_msun=float(mass_function(a0, res[10], res[0] - parallax_bias_mas)),
+                   mass_function_uncorrected_msun=float(mass_function(a0, res[10], res[0])),
+                   search_boundary=bool(res[10] <= pmin * 1.0001 or res[10] >= 9999 or res[14] >= .9899),
+                   uncertainty_valid=errors_ok)
+        return out, keep
+    except Exception as exc:
+        out.update(status='failed', error='%s: %s' % (type(exc).__name__, exc))
+        return out, None
+
+
+def fit_and_cut(t, psi, pf, y, e, k, parallax_bias_mas, source_id=0):
+    '''
+    Steps 2-5 for a source that passed the triage (production stage2_v3): the orbit, first-pass cuts, scan-angle test,
+    runner-up search, catalog rule and long-period sampling. e are formal errors.
+    '''
+    plx5, splx5 = five_param(t, psi, pf, y, e * k)
+    pmin = 1.0 if (np.isfinite(plx5) and plx5 - parallax_bias_mas > PLX_PMIN1 and plx5 / splx5 > PLX_SNR_PMIN1) else 10.0
+    r, keep = fit_orbit(t, psi, pf, y, e, k, parallax_bias_mas, pmin)
+    r.update(parallax_5p_mas=plx5, sigma_parallax_5p_mas=splx5, p_min_days=pmin)
+    r.update({'ru_' + c: np.nan for c in ('P', 'phi', 'e', 'chi2', 'P2', 'phi2', 'e2', 'chi2_2')})
+    r.update(gap=np.nan, runner_up_period=np.nan, D_long=np.nan, P_long=np.nan, long_period_flag=False, **dict.fromkeys(LP.COLUMNS, np.nan))
+    r['first_pass'] = r['rule_A'] = r['rule_B'] = False
+    if r['status'] != 'orbital':
+        return r
+    t, psi, pf, y, e = (a[keep] for a in (t, psi, pf, y, e)) if keep is not None else (t, psi, pf, y, e)
+    es = e * k; P = r['period_days']
+    with np.errstate(all='ignore'):
+        fp = bool(r['a0_mas'] / r['sigma_a0_mas'] > 5 and r['parallax_fitted_mas'] / r['sigma_parallax_mas'] > 5 and r['reduced_chi2_orbit'] < 1.5
+                  and r['uncertainty_valid'] and not r['search_boundary'])
+    r['first_pass'] = fp
+    if not fp:
+        return r
+    r.update(sas.evaluate(t, psi, pf, y, es, r['parameters'], gm, c_funcs(), expected_chi2=r['chi2_orbit']))
+    r.update(dict(zip(['ru_P', 'ru_phi', 'ru_e', 'ru_chi2', 'ru_P2', 'ru_phi2', 'ru_e2', 'ru_chi2_2'], runner_up(t, psi, pf, y, es, pmin))))
+    g, P2 = gap_of(*[np.array([r[c]], float) for c in ('period_days', 'chi2_orbit', 'ru_P', 'ru_chi2', 'ru_P2', 'ru_chi2_2')])
+    r['gap'], r['runner_up_period'] = float(g[0]), float(P2[0])
+    for lab in 'AB':
+        r['rule_' + lab] = bool(rules.passes(lab, *[np.array([r[c]], float) for c in ('period_days', 'scan_angle_delta_bic', 'scan_angle_delta_bic_h3',
+                                                                                     'gap', 'runner_up_period', 'sigma_period_days')])[0])
+    if r['rule_A'] and P > LP.P_MIN_SAMPLE:
+        r['D_long'], r['P_long'] = long_search(t, psi, pf, y, es, P, r['chi2_orbit'])
+        th = r['parameters']
+        try:
+            r.update(LP.sample_orbit(t, psi, pf, y, es, P, th[7], th[6], r['chi2_orbit'], c_funcs(), source_id=int(source_id), bias=parallax_bias_mas))
+        except Exception as exc:
+            r['lp_error'] = type(exc).__name__
+        r['long_period_flag'] = bool(LP.long_period_flag(P, r['lp_a0_over_error']))
+    return r
+
+
+# ------------------------------------------------------------------------------------------------- flags and jackknife
+def jackknife(t, psi, plx_factor, ast_obs, ast_err, k, parallax_bias_mas, period_days, source_id=0):
+    '''
+    Leave-one-visibility-period-out refits (groups of epochs separated by > 4 d) with the full recipe of fit_and_cut.
+    A refit recovers the orbit if it is orbital, passes the first-pass cuts and the catalog rule, and its period is within
+    0.05 dex of period_days. Returns (jack_frac, n_visits). Run by the catalog for solutions with f_M > 1 Msun only.
+    '''
+    arr = [np.asarray(a, float) for a in (t, psi, plx_factor, ast_obs, ast_err)]
+    tt = arr[0]; ts = np.sort(tt)
+    gs = np.concatenate([[0], np.cumsum(np.diff(ts * 365.25) > 4)])
+    groups = gs[np.argsort(np.argsort(tt, kind='stable'), kind='stable')]
+    n = int(groups.max() + 1); ok = []
+    for g in range(n):
+        m = groups != g
+        x = fit_and_cut(*[a[m] for a in arr], k, parallax_bias_mas, source_id)
+        ok.append(bool(x['status'] == 'orbital' and x['rule_A'] and abs(np.log10(x['period_days'] / period_days)) < JACK_DLOGP))
+    return float(np.mean(ok)), n
+
+
+def flag_bits(r, jack_frac=np.nan, ipd_frac_multi_peak=None):
+    '''
+    The catalog flag bits of a catalog solution r (a dict with period_days, mass_function_msun, parallax_fitted_mas,
+    sigma_parallax_mas, long_period_flag):
+      1  f_M > 1 and jackknife fraction < 0.7 (or not computed)
+      2  f_M > 1 and ipd_frac_multi_peak >= 5 (or NaN: missing in gaia_source); not set if ipd_frac_multi_peak is None
+      4  long_period_flag
+      8  P_orb in a scanning-law window (31.2-31.8, 90.0-92.7, 95.4-96.8, 181.2-184.6 d)
+      16 parallax/sigma <= max(5, 500 (P_orb/d)^(-2/3))
+    '''
+    P, fm = float(r['period_days']), float(r['mass_function_msun'])
+    big = fm > 1
+    with np.errstate(invalid='ignore', divide='ignore'):
+        b1 = big and not (float(jack_frac) >= JACK_FRAC_MIN - 1e-6)
+        b2 = big and ipd_frac_multi_peak is not None and not (float(ipd_frac_multi_peak) < 5)
+        b8 = any(lo < P < hi for lo, hi in SCAN_WINDOWS)
+        b16 = bool(float(r['parallax_fitted_mas']) / float(r['sigma_parallax_mas']) <= max(5., 500. * P ** (-2. / 3.)))
+    return int(1 * b1 + 2 * b2 + 4 * bool(r['long_period_flag']) + 8 * b8 + 16 * b16)
+
+
+# ------------------------------------------------------------------------------------------------- one source, end to end
+def fit_catalog_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, phot_g_mean_mag, bp_rp, tentative_parallax_bias,
+                         source_id=0, ipd_frac_multi_peak=None, k=None, run_jackknife='auto'):
+    '''
+    Fit one source as for the DR4 orbit catalog and return the catalog columns as a dict.
+
+    t_ast_yr, psi, plx_factor, ast_obs, ast_err: epoch astrometry from gaiamock.dr4.epochs.reduce_epoch_astrometry (ast_err
+        are the formal errors; they are multiplied by k here).
+    phot_g_mean_mag, bp_rp, tentative_parallax_bias: from DR4 gaia_source (NaN if missing). k(G, BP-RP) follows from G and
+        BP-RP unless k is given; a missing bias is filled as in the catalog.
+    source_id: seeds the long-period posterior sampling (the catalog uses the source_id, so pass it to reproduce lp_*).
+    ipd_frac_multi_peak: from gaia_source, for flag bit 2 (NaN if missing there, which sets the bit for f_M > 1, as in the
+        catalog); None (the default, e.g. for simulated sources) means no image-parameter information: bit 2 is not set.
+    run_jackknife: 'auto' runs the jackknife (about 30x the cost of one fit) for catalog solutions with f_M > 1, as the catalog
+        does; True or False to force it.
+
+    Main keys: status, in_catalog (= first_pass and rule_A), first_pass, rule_A, period_days, eccentricity, a0_mas,
+    a0_over_error, parallax_fitted_mas, parallax_over_error, parallax_bias_mas, parallax_corrected_mas, mass_function_msun,
+    flag_bits, flag, plus every column of the catalog that depends on the fit (see the catalog README), and
+      parameters           the 12 fitted parameters THETA_NAMES (ra_offset, dec_offset, parallax, pmra, pmdec, P, e, phi_p, A, B, F, G)
+      covariance           their 12 x 12 covariance; the uncertainties sigma_* are the square roots of its diagonal. Like them it is
+                           the Gauss-Newton covariance, inflated according to the goodness of fit (gaiamock's NSS-like factor)
+      Campbell elements    t_periastron_days, inclination_deg, pos_ascending_node_deg, arg_periastron_deg and their sigma_*, and
+                           covariance_campbell for CAMPBELL_NAMES (angles in degrees); see campbell_elements()
+      keep                 the epochs used after clipping
+    '''
+    start = time.process_time()
+    arr = [np.ascontiguousarray(np.asarray(a, float)) for a in (t_ast_yr, psi, plx_factor, ast_obs, ast_err)]
+    if k is None:
+        k, k_origin = k_for_fit(phot_g_mean_mag, bp_rp)
+    else:
+        k, k_origin = float(k), 7
+    bias, bias_missing = fill_parallax_bias(tentative_parallax_bias, phot_g_mean_mag, bp_rp)
+    n, vis, c5 = triage(arr[0], arr[1], arr[2], arr[3], arr[4] * k)
+    covered = n >= 13 and vis >= 12
+    r = dict(source_id=int(source_id), k=k, k_origin=k_origin, bias_missing=bias_missing, chi2_5_dof=c5, triage_pass=bool(covered and c5 > CHI2NU5_MIN))
+    if not r['triage_pass']:
+        r.update(status='insufficient_coverage' if not covered else 'below_triage', n_epochs=n, visibility_periods=vis, first_pass=False,
+                 rule_A=False, in_catalog=False, parameters=np.full(12, np.nan))
+        return r
+    # the catalog fit uses a zero bias where DR4 gives none (v1) and fills it afterwards (v1.1): mass functions are then updated,
+    # the long-period posterior percentiles of f_M (lp_fm_*) are not
+    fit_bias = 0. if bias_missing else bias
+    x = fit_and_cut(*arr, k, fit_bias, source_id)
+    r.update(x)
+    r['in_catalog'] = bool(r['first_pass'] and r['rule_A'])
+    r['parallax_bias_mas'] = bias
+    if r['status'].startswith('orbital'):
+        r['parallax_corrected_mas'] = r['parallax_fitted_mas'] - bias
+        r['mass_function_msun'] = mass_function(r['a0_mas'], r['period_days'], r['parallax_corrected_mas'])
+        with np.errstate(invalid='ignore', divide='ignore'):
+            r['a0_over_error'] = r['a0_mas'] / r['sigma_a0_mas']
+            r['parallax_over_error'] = r['parallax_fitted_mas'] / r['sigma_parallax_mas']
+        for j, name in enumerate(THETA_NAMES[:5]):
+            if name != 'parallax_fitted_mas':
+                r['theta_' + name] = float(r['parameters'][j])
+    if r['in_catalog']:
+        jk = run_jackknife if run_jackknife != 'auto' else bool(r['mass_function_msun'] > 1)
+        r['jackknifed'] = bool(jk); r['jack_frac'], r['jack_n_visits'] = (jackknife(*arr, k, fit_bias, r['period_days'], source_id) if jk else (np.nan, -1))
+        r['flag_bits'] = flag_bits(r, r['jack_frac'], ipd_frac_multi_peak)
+        r['flag'] = 'suspicious' if r['flag_bits'] > 0 else 'ok'
+    keep = np.ones(len(arr[0]), bool)
+    if r.get('clipped_epochs'):
+        keep[[int(i) for i in r['clipped_epochs'].split(',')]] = False
+    r['keep'] = keep
+    r['cpu_seconds'] = time.process_time() - start
+    return r
+
+
+def fit_source(source_id, run_jackknife='auto', verbose=True):
+    '''
+    Download the DR4 epoch astrometry and gaia_source row of one source from the ESA archive, reduce the epochs, and fit them
+    as for the catalog. Returns (result dict of fit_catalog_solution, epochs dict, gaia_source dict).
+    '''
+    from .epochs import download_epoch_astrometry, query_gaia_source, reduce_epoch_astrometry
+    gs = query_gaia_source(source_id)
+    ep = reduce_epoch_astrometry(download_epoch_astrometry(source_id))
+    if verbose:
+        print('%d: %d transits, %d accepted epochs (%s)' % (source_id, sum(ep['reasons'].values()), len(ep['t_ast_yr']),
+                                                          ', '.join('%s %d' % kv for kv in ep['reasons'].items())))
+    r = fit_catalog_solution(ep['t_ast_yr'], ep['psi'], ep['plx_factor'], ep['ast_obs'], ep['ast_err'], gs['phot_g_mean_mag'], gs['bp_rp'],
+                             gs['tentative_parallax_bias'], source_id=source_id, ipd_frac_multi_peak=gs['ipd_frac_multi_peak'],
+                             run_jackknife=run_jackknife)
+    return r, ep, gs
