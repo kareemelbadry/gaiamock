@@ -1,0 +1,96 @@
+'''Tests of gaiamock.dr4 that need neither network access nor the scanning-law files.'''
+import numpy as np
+import pytest
+
+import gaiamock
+import gaiamock.dr4 as D4
+from gaiamock.dr4 import uncertainties as U
+
+
+def test_k_grid_cell_centers():
+    t = U.read_table('k_grid.csv')
+    i = np.flatnonzero(t['has_color'] > 0)[::97]
+    k = D4.epoch_error_scale(t['g_lo'][i] + 0.05, t['bp_rp_lo'][i] + 0.05)
+    np.testing.assert_allclose(k, t['k'][i], rtol=1e-12)
+    j = np.flatnonzero(t['has_color'] == 0)[::5]
+    np.testing.assert_allclose(D4.epoch_error_scale(t['g_lo'][j] + 0.05, np.nan), t['k'][j], rtol=1e-12)
+
+
+def test_k_for_fit_fallbacks():
+    assert D4.k_for_fit(np.nan, 1.0) == (1.0, U.ORIGIN_UNITY_MISSING_G)
+    k, origin = D4.k_for_fit(15.0, 1.0)
+    assert origin == U.ORIGIN_GRID and 0.8 < k < 1.5
+    assert D4.k_for_fit(15.0, np.nan)[1] == U.ORIGIN_GRID_NO_COLOR
+
+
+def _transit(y, err, flags=None, used=None, blended=False, multipeak=False):
+    n = 10
+    return dict(blended=blended, multipeak=multipeak, used_by_agis_al=np.ones(n, bool) if used is None else used,
+                ccd_proc_flags=np.zeros(n, int) if flags is None else flags, centroid_pos_al=np.asarray(y, float),
+                centroid_pos_error_al=np.full(n, err), obs_time_tcb=np.full(n, 2.5e17) + np.arange(n) * 4.85e9,
+                scan_pos_angle=np.full(n, 30.), parallax_factor_al=0.5, obs_time_bary_corr=-1e11)
+
+
+def test_reduce_transit():
+    y = np.full(10, 1.0); y[0] = 100.                 # the sky mapper is never used
+    v, reason, n = D4.reduce_transit(**_transit(y, 0.2))
+    assert reason == 'accepted' and n == 0 and np.isclose(v[3], 1.0) and np.isclose(v[4], 0.2 / 3)
+    y[5] = 5.                                         # a 20 sigma outlier is clipped
+    v, reason, n = D4.reduce_transit(**_transit(y, 0.2))
+    assert n == 1 and np.isclose(v[3], 1.0) and np.isclose(v[4], 0.2 / np.sqrt(8))
+    flags = np.zeros(10, int); flags[2:9] = 0x10      # CCD veto mask 0x50
+    assert D4.reduce_transit(**_transit(np.ones(10), 0.2, flags=flags))[1] == 'fewer_than_3_after_validity_cosmetic'
+    assert D4.reduce_transit(**_transit(np.ones(10), 0.2, blended=True))[1] == 'blended'
+    assert D4.reduce_transit(**_transit(np.ones(10), 0.2, multipeak=None))[1] == 'unknown_epoch_flag'
+    v, _, _ = D4.reduce_transit(**_transit(np.ones(10), 0.2))
+    assert np.isclose(v[1], np.radians(30.)) and v[2] == 0.5
+
+
+def _epochs(n=90, seed=1):
+    rng = np.random.default_rng(seed)
+    t = np.sort(rng.uniform(-2.68, 2.6, n))           # the DR4 span, in years from J2017.5
+    psi = rng.uniform(-np.pi, np.pi, n)
+    pf = 0.6 * np.sin(2 * np.pi * t + 0.3) * np.cos(psi)
+    return t, psi, pf
+
+
+def test_model_matches_fit_model():
+    t, psi, pf = _epochs()
+    c = gaiamock.read_in_C_functions()
+    A, B, F, G = D4.thiele_innes(1.3, 0.7, 2.0, 1.1)
+    P, e, Tp = 300., 0.4, 50.
+    eta = D4.model_al(t, psi, pf, 2.0, 3., -4., 0.1, -0.2, period=P, ecc=e, Tp=Tp, A=A, B=B, F=F, G=G, c_funcs=c)
+    theta = np.array([0.1, -0.2, 2.0, 3., -4., P, e, (2 * np.pi * Tp / P) % (2 * np.pi), A, B, F, G])
+    res = gaiamock.get_astrometric_residuals_12par(t, psi, pf, eta, np.ones(len(t)), theta, c)
+    assert np.max(np.abs(res)) < 1e-9
+
+
+def test_fit_recovers_orbit():
+    t, psi, pf = _epochs()
+    d = D4.predict_epoch_astrometry(0., 0., 15., 1.0, parallax=3., pmra=5., pmdec=-2., period=250., ecc=0.3, Tp=40., a0_mas=1.5,
+                                    inc=1.0, Omega=0.4, omega=2.2, epochs=(t, psi, pf), rng=3)
+    r = D4.fit_catalog_solution(d['t_ast_yr'], d['psi'], d['plx_factor'], d['ast_obs'], d['ast_err'], 15., 1.0, -0.03, source_id=1)
+    assert r['status'] == 'orbital' and r['in_catalog']
+    assert abs(r['period_days'] / 250. - 1) < 0.01 and abs(r['a0_mas'] / 1.5 - 1) < 0.05
+    assert abs(r['parallax_fitted_mas'] - 3.) < 0.05 and r['flag_bits'] == 0
+
+
+def test_single_star_is_not_fit():
+    t, psi, pf = _epochs()
+    d = D4.predict_epoch_astrometry(0., 0., 15., 1.0, parallax=3., epochs=(t, psi, pf), rng=4)
+    r = D4.fit_catalog_solution(d['t_ast_yr'], d['psi'], d['plx_factor'], d['ast_obs'], d['ast_err'], 15., 1.0, -0.03)
+    assert not r['triage_pass'] and not r['in_catalog']
+
+
+def test_flag_bits():
+    r = dict(period_days=91.3, mass_function_msun=2., parallax_fitted_mas=1., sigma_parallax_mas=0.5, long_period_flag=False)
+    assert D4.flag_bits(r, jack_frac=0.5, ipd_frac_multi_peak=10) == 1 + 2 + 8 + 16
+    r = dict(period_days=500., mass_function_msun=0.1, parallax_fitted_mas=10., sigma_parallax_mas=0.1, long_period_flag=True)
+    assert D4.flag_bits(r) == 4
+
+
+def test_parallax_bias_fill():
+    assert D4.fill_parallax_bias(-0.02, 15., 1.) == (-0.02, False)
+    b, filled = D4.fill_parallax_bias(np.nan, 15., 1.)
+    assert filled and -0.2 < b < 0.1
+    assert D4.fill_parallax_bias(np.nan, np.nan, np.nan)[1]
