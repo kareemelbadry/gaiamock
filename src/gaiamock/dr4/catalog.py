@@ -278,12 +278,12 @@ def jackknife(t, psi, plx_factor, ast_obs, ast_err, k, parallax_bias_mas, period
     return float(np.mean(ok)), n
 
 
-def flag_bits(r, jack_frac=np.nan, ipd_frac_multi_peak=np.nan):
+def flag_bits(r, jack_frac=np.nan, ipd_frac_multi_peak=None):
     '''
     The catalog flag bits of a catalog solution r (a dict with period_days, mass_function_msun, parallax_fitted_mas,
     sigma_parallax_mas, long_period_flag):
       1  f_M > 1 and jackknife fraction < 0.7 (or not computed)
-      2  f_M > 1 and ipd_frac_multi_peak >= 5 (or missing)
+      2  f_M > 1 and ipd_frac_multi_peak >= 5 (or NaN: missing in gaia_source); not set if ipd_frac_multi_peak is None
       4  long_period_flag
       8  P_orb in a scanning-law window (31.2-31.8, 90.0-92.7, 95.4-96.8, 181.2-184.6 d)
       16 parallax/sigma <= max(5, 500 (P_orb/d)^(-2/3))
@@ -292,7 +292,7 @@ def flag_bits(r, jack_frac=np.nan, ipd_frac_multi_peak=np.nan):
     big = fm > 1
     with np.errstate(invalid='ignore', divide='ignore'):
         b1 = big and not (float(jack_frac) >= JACK_FRAC_MIN - 1e-6)
-        b2 = big and not (float(ipd_frac_multi_peak) < 5)
+        b2 = big and ipd_frac_multi_peak is not None and not (float(ipd_frac_multi_peak) < 5)
         b8 = any(lo < P < hi for lo, hi in SCAN_WINDOWS)
         b16 = bool(float(r['parallax_fitted_mas']) / float(r['sigma_parallax_mas']) <= max(5., 500. * P ** (-2. / 3.)))
     return int(1 * b1 + 2 * b2 + 4 * bool(r['long_period_flag']) + 8 * b8 + 16 * b16)
@@ -300,7 +300,7 @@ def flag_bits(r, jack_frac=np.nan, ipd_frac_multi_peak=np.nan):
 
 # ------------------------------------------------------------------------------------------------- one source, end to end
 def fit_catalog_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, phot_g_mean_mag, bp_rp, tentative_parallax_bias,
-                         source_id=0, ipd_frac_multi_peak=np.nan, k=None, run_jackknife='auto'):
+                         source_id=0, ipd_frac_multi_peak=None, k=None, run_jackknife='auto'):
     '''
     Fit one source as for the DR4 orbit catalog and return the catalog columns as a dict.
 
@@ -309,7 +309,8 @@ def fit_catalog_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, phot_g_mea
     phot_g_mean_mag, bp_rp, tentative_parallax_bias: from DR4 gaia_source (NaN if missing). k(G, BP-RP) follows from G and
         BP-RP unless k is given; a missing bias is filled as in the catalog.
     source_id: seeds the long-period posterior sampling (the catalog uses the source_id, so pass it to reproduce lp_*).
-    ipd_frac_multi_peak: from gaia_source, for flag bit 2.
+    ipd_frac_multi_peak: from gaia_source, for flag bit 2 (NaN if missing there, which sets the bit for f_M > 1, as in the
+        catalog); None (the default, e.g. for simulated sources) means no image-parameter information: bit 2 is not set.
     run_jackknife: 'auto' runs the jackknife (about 30x the cost of one fit) for catalog solutions with f_M > 1, as the catalog
         does; True or False to force it.
 

@@ -87,6 +87,8 @@ def test_flag_bits():
     assert D4.flag_bits(r, jack_frac=0.5, ipd_frac_multi_peak=10) == 1 + 2 + 8 + 16
     r = dict(period_days=500., mass_function_msun=0.1, parallax_fitted_mas=10., sigma_parallax_mas=0.1, long_period_flag=True)
     assert D4.flag_bits(r) == 4
+    r = dict(period_days=500., mass_function_msun=3., parallax_fitted_mas=10., sigma_parallax_mas=0.1, long_period_flag=False)
+    assert D4.flag_bits(r, jack_frac=1.) == 0 and D4.flag_bits(r, jack_frac=1., ipd_frac_multi_peak=np.nan) == 2
 
 
 def test_parallax_bias_fill():
