@@ -7,10 +7,10 @@ tentative_parallax_bias from DR4 gaia_source, and returns the catalog columns:
   1 coverage and triage: >= 13 epochs in >= 12 visibility periods (groups separated by > 4 d), and chi2_nu of the
     five-parameter solution > 1.30 with the rescaled errors k(G, BP-RP) x formal (otherwise no orbit is fitted);
   2 the orbit: gaiamock.fit_full_astrometric_cascade with the periodogram_multistart_v2 optimizer, outlier clipping of up to
-    3 epochs at 4 sigma, and P_min = 1 d if the five-parameter parallax (minus the bias) is > 1000/300 mas with
+    3 epochs at 4 sigma, and P_min = 1 d if the five-parameter parallax (minus the bias) is > 1000/500 mas with
     parallax/error > 5, else 10 d (the search runs to 10^4 d);
-  3 first-pass cuts: a0/sigma_a0 > 5, parallax/sigma > 5, chi2_orbit/(N - 12) < 1.5, valid uncertainties, not at the edge of
-    the search (P_orb <= 1.0001 P_min, P_orb >= 9999 d, e >= 0.9899);
+  3 the basic cuts (result key first_pass): a0/sigma_a0 > 5, parallax/sigma > 5, chi2_orbit/(N - 12) < 1.5, valid
+    uncertainties, not at the edge of the search (P_orb <= 1.0001 P_min, P_orb >= 9999 d, e >= 0.9899);
   4 the scan-angle test (scan_test.py) and the alternate (runner-up) period search; the catalog rule (rules.py, rule A):
     P <= 1000 d: dBIC >= 10 and dBIC + Delta chi2_alt >= 90; P > 1000 d: dBIC_h3 >= 10; Delta chi2_alt >= 5 when the runner-up
     is a distinct period;
@@ -18,7 +18,8 @@ tentative_parallax_bias from DR4 gaia_source, and returns the catalog columns:
   6 the parallax zero point (filled where DR4 gives none), f_M, and the flag bits (flag_bits()).
 
 Every step uses the kept epochs after clipping, except the triage. The result is in_catalog = first_pass and rule_A.
-The functions reproduce the production code used for the catalog (fits_v3, provenance c5ab4f314c6711b4) line by line.
+The functions are the production code of catalog v2 (refit v4, provenance c3acab2e8c59b1d6), which used P_min = 1 d inside
+500 pc. Catalog v1 (refit v3, provenance c5ab4f314c6711b4) used 300 pc; set PLX_PMIN1 = 1000 / 300 to reproduce it.
 '''
 import os
 import time
@@ -32,7 +33,8 @@ from . import scan_test as sas
 from .uncertainties import k_for_fit, read_table
 
 CHI2NU5_MIN = 1.30                   # triage: fit an orbit if chi2_nu of the five-parameter solution exceeds this
-PLX_PMIN1, PLX_SNR_PMIN1 = 1000.0 / 300.0, 5.0      # P_min = 1 d inside 300 pc (five-parameter parallax), else 10 d
+PLX_PMIN1, PLX_SNR_PMIN1 = 1000.0 / 500.0, 5.0      # P_min = 1 d inside 500 pc (five-parameter parallax), else 10 d
+                                                    # (catalog v2; catalog v1 used 1000 / 300)
 OPTIONS = dict(verbose=False, show_residuals=False, binned=True, ruwe_min=0.0, skip_acceleration=True,
                optimizer='periodogram_multistart_v2', reject_outlier='clip', clip_sigma=4.0, max_clipped=3, return_mask=True)
 SCAN_WINDOWS = [(31.2, 31.8), (90.0, 92.7), (95.4, 96.8), (181.2, 184.6)]   # flag bit 8: 63 d/2, 1 yr/4, 1/(3.8/yr), 1 yr/2
@@ -275,7 +277,7 @@ def fit_orbit(t, psi, pf, y, e, k, parallax_bias_mas, pmin):
 
 def fit_and_cut(t, psi, pf, y, e, k, parallax_bias_mas, source_id=0):
     '''
-    Steps 2-5 for a source that passed the triage (production stage2_v3): the orbit, first-pass cuts, scan-angle test,
+    Steps 2-5 for a source that passed the triage (production stage2_v3): the orbit, basic cuts, scan-angle test,
     runner-up search, catalog rule and long-period sampling. e are formal errors.
     '''
     plx5, splx5 = five_param(t, psi, pf, y, e * k)
@@ -317,7 +319,7 @@ def fit_and_cut(t, psi, pf, y, e, k, parallax_bias_mas, source_id=0):
 def jackknife(t, psi, plx_factor, ast_obs, ast_err, k, parallax_bias_mas, period_days, source_id=0):
     '''
     Leave-one-visibility-period-out refits (groups of epochs separated by > 4 d) with the full recipe of fit_and_cut.
-    A refit recovers the orbit if it is orbital, passes the first-pass cuts and the catalog rule, and its period is within
+    A refit recovers the orbit if it is orbital, passes the basic cuts and the catalog rule, and its period is within
     0.05 dex of period_days. Returns (jack_frac, n_visits). Run by the catalog for solutions with f_M > 1 Msun only.
     '''
     arr = [np.asarray(a, float) for a in (t, psi, plx_factor, ast_obs, ast_err)]
@@ -335,12 +337,13 @@ def jackknife(t, psi, plx_factor, ast_obs, ast_err, k, parallax_bias_mas, period
 def flag_bits(r, jack_frac=np.nan, ipd_frac_multi_peak=None):
     '''
     The catalog flag bits of a catalog solution r (a dict with period_days, mass_function_msun, parallax_fitted_mas,
-    sigma_parallax_mas, long_period_flag):
-      1  f_M > 1 and jackknife fraction < 0.7 (or not computed)
-      2  f_M > 1 and ipd_frac_multi_peak >= 5 (or NaN: missing in gaia_source); not set if ipd_frac_multi_peak is None
-      4  long_period_flag
-      8  P_orb in a scanning-law window (31.2-31.8, 90.0-92.7, 95.4-96.8, 181.2-184.6 d)
-      16 parallax/sigma <= max(5, 500 (P_orb/d)^(-2/3))
+    sigma_parallax_mas, long_period_flag), with the flag names of the catalog paper:
+      1  jackknife              f_M > 1 and jackknife fraction < 0.7 (or not computed)
+      2  multi-peak             f_M > 1 and ipd_frac_multi_peak >= 5 (or NaN: missing in gaia_source); not set if
+                                ipd_frac_multi_peak is None
+      4  long-period            long_period_flag
+      8  scanning-law           P_orb in a scanning-law window (31.2-31.8, 90.0-92.7, 95.4-96.8, 181.2-184.6 d)
+      16 parallax-significance  parallax/sigma <= max(5, 500 (P_orb/d)^(-2/3))
     '''
     P, fm = float(r['period_days']), float(r['mass_function_msun'])
     big = fm > 1
@@ -368,9 +371,10 @@ def fit_catalog_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, phot_g_mea
     run_jackknife: 'auto' runs the jackknife (about 30x the cost of one fit) for catalog solutions with f_M > 1, as the catalog
         does; True or False to force it.
 
-    Main keys: status, in_catalog (= first_pass and rule_A), first_pass, rule_A, period_days, eccentricity, a0_mas,
-    a0_over_error, parallax_fitted_mas, parallax_over_error, parallax_bias_mas, parallax_corrected_mas, mass_function_msun,
-    flag_bits, flag, plus every column of the catalog that depends on the fit (see the catalog README), and
+    Main keys: status, in_catalog (= first_pass and rule_A), first_pass (passes the basic cuts), rule_A, period_days,
+    eccentricity, a0_mas, a0_over_error, parallax_fitted_mas, parallax_over_error, parallax_bias_mas,
+    parallax_corrected_mas, mass_function_msun, flag_bits, flag, plus every column of the catalog that depends on the fit
+    (see the catalog README), and
       parameters           the 12 fitted parameters THETA_NAMES (ra_offset, dec_offset, parallax, pmra, pmdec, P, e, phi_p, A, B, F, G)
       covariance           their 12 x 12 covariance; the uncertainties sigma_* are the square roots of its diagonal. Like them it is
                            the Gauss-Newton covariance, inflated according to the goodness of fit (gaiamock's NSS-like factor)
