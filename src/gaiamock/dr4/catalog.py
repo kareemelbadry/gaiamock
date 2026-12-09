@@ -7,7 +7,7 @@ tentative_parallax_bias from DR4 gaia_source, and returns the catalog columns:
   1 coverage and triage: >= 13 epochs in >= 12 visibility periods (groups separated by > 4 d), and chi2_nu of the
     five-parameter solution > 1.30 with the rescaled errors k(G, BP-RP) x formal (otherwise no orbit is fitted);
   2 the orbit: gaiamock.fit_full_astrometric_cascade with the periodogram_multistart_v2 optimizer, outlier clipping of up to
-    3 epochs at 4 sigma, and P_min = 1 d if the five-parameter parallax (minus the bias) is > 1000/300 mas with
+    3 epochs at 4 sigma, and P_min = 1 d if the five-parameter parallax (minus the bias) is > 1000/500 mas with
     parallax/error > 5, else 10 d (the search runs to 10^4 d);
   3 the basic cuts (result key first_pass): a0/sigma_a0 > 5, parallax/sigma > 5, chi2_orbit/(N - 12) < 1.5, valid
     uncertainties, not at the edge of the search (P_orb <= 1.0001 P_min, P_orb >= 9999 d, e >= 0.9899);
@@ -18,7 +18,8 @@ tentative_parallax_bias from DR4 gaia_source, and returns the catalog columns:
   6 the parallax zero point (filled where DR4 gives none), f_M, and the flag bits (flag_bits()).
 
 Every step uses the kept epochs after clipping, except the triage. The result is in_catalog = first_pass and rule_A.
-The functions reproduce the production code used for the catalog (fits_v3, provenance c5ab4f314c6711b4) line by line.
+The functions are the production code of catalog v2 (refit v4, provenance c3acab2e8c59b1d6), which used P_min = 1 d inside
+500 pc. Catalog v1 (refit v3, provenance c5ab4f314c6711b4) used 300 pc; set PLX_PMIN1 = 1000 / 300 to reproduce it.
 '''
 import os
 import time
@@ -32,7 +33,8 @@ from . import scan_test as sas
 from .uncertainties import k_for_fit, read_table
 
 CHI2NU5_MIN = 1.30                   # triage: fit an orbit if chi2_nu of the five-parameter solution exceeds this
-PLX_PMIN1, PLX_SNR_PMIN1 = 1000.0 / 300.0, 5.0      # P_min = 1 d inside 300 pc (five-parameter parallax), else 10 d
+PLX_PMIN1, PLX_SNR_PMIN1 = 1000.0 / 500.0, 5.0      # P_min = 1 d inside 500 pc (five-parameter parallax), else 10 d
+                                                    # (catalog v2; catalog v1 used 1000 / 300)
 OPTIONS = dict(verbose=False, show_residuals=False, binned=True, ruwe_min=0.0, skip_acceleration=True,
                optimizer='periodogram_multistart_v2', reject_outlier='clip', clip_sigma=4.0, max_clipped=3, return_mask=True)
 SCAN_WINDOWS = [(31.2, 31.8), (90.0, 92.7), (95.4, 96.8), (181.2, 184.6)]   # flag bit 8: 63 d/2, 1 yr/4, 1/(3.8/yr), 1 yr/2
