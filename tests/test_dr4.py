@@ -87,6 +87,65 @@ def test_gate4_rule():
     np.testing.assert_allclose(ep['ast_obs'], 1 + 0.01 * np.arange(4))
 
 
+def _exact_al(t, psi, bg, ra, dec, pmra, pmdec, plx, vr):
+    """AL position [mas] in the exact model of a source in uniform space motion (DR4 astrometry paper Eq. D.1), the AL
+    parallax factor, and the linear-model AL position"""
+    mas = 180 / np.pi * 3600e3
+    a, d = np.radians(ra), np.radians(dec)
+    r0 = np.array([np.cos(d) * np.cos(a), np.cos(d) * np.sin(a), np.sin(d)])
+    p0 = np.array([-np.sin(a), np.cos(a), 0.]); q0 = np.array([-np.sin(d) * np.cos(a), -np.sin(d) * np.sin(a), np.cos(d)])
+    mur = vr * plx / 4.740470446 / mas
+    u = r0 + t[:, None] * (p0 * pmra / mas + q0 * pmdec / mas + r0 * mur) - plx / mas * bg
+    ru = u @ r0
+    s, c = np.sin(psi), np.cos(psi)
+    fw = -(bg @ p0) * s - (bg @ q0) * c
+    exact = ((u @ p0) / ru * s + (u @ q0) / ru * c) * mas
+    linear = t * (pmra * s + pmdec * c) + plx * fw
+    return exact, fw, linear
+
+
+def test_absolute_magnitude_cut():
+    from gaiamock.dr4 import catalog as CAT
+    t, psi, pf = _epochs(40, seed=5)
+    y = 300.0 * pf + 0.5 * np.sin(2 * np.pi * t / 0.9) * np.sin(psi) + np.random.default_rng(5).normal(0, 0.05, len(t))
+    err = np.full(len(t), 0.05)
+    r = D4.fit_catalog_solution(t, psi, pf, y, err, 20.5, 1.0, 0.0, k=1.0, run_jackknife=False)     # 300 mas at G = 20.5: M_G = 22.9
+    assert r['status'].startswith('orbital') and np.isclose(r['M_G_fit'], 20.5 + 5 * np.log10(r['parallax_fitted_mas'] / 100))
+    assert r['M_G_fit'] > CAT.MG_FIT_MAX and not r['in_catalog']
+    r2 = D4.fit_catalog_solution(t, psi, pf, y, err, 15.0, 1.0, 0.0, k=1.0, run_jackknife=False)
+    assert r2['M_G_fit'] < CAT.MG_FIT_MAX and r2['in_catalog'] == bool(r2['first_pass'] and r2['rule_A'])
+
+
+def test_perspective_correction():
+    rng = np.random.default_rng(3)
+    t = np.sort(rng.uniform(-2.65, 2.62, 120)); psi = rng.uniform(-np.pi, np.pi, 120)
+    lam = 2 * np.pi * t + 1.0
+    bg = np.column_stack([np.cos(lam), 0.917 * np.sin(lam), 0.398 * np.sin(lam)])     # a circular 1-au orbit in the ecliptic
+    star = dict(ra=77.9, dec=-45.0, pmra=6500., pmdec=-5730., plx=254.0)                # Kapteyn-like
+    ex, fw, lin = _exact_al(t, psi, bg, vr=245.0, **star)
+    ex0, _, _ = _exact_al(t, psi, bg, vr=0.0, **star)
+    s = D4.perspective_correction(t, psi, fw, star['plx'], star['pmra'], star['pmdec'], 245.0)
+    assert np.max(np.abs(ex - lin)) > 1.0                                                # mas: large for this star
+    assert np.max(np.abs((ex - ex0) - s)) < 2e-3                                         # the v_r-dependent terms
+    # the catalog rule: correct if the correction is worth more than 1 in chi2 after a five-parameter fit
+    err = np.full(len(t), 0.06)
+    y = ex + rng.normal(0, 0.06, len(t))
+    p = dict(parallax=star['plx'], pmra=star['pmra'], pmdec=star['pmdec'], radial_velocity=245.0)
+    r0 = D4.fit_catalog_solution(t, psi, fw, y, err, 12.0, 1.0, 0.0, k=1.0, run_jackknife=False)
+    r1 = D4.fit_catalog_solution(t, psi, fw, y, err, 12.0, 1.0, 0.0, k=1.0, run_jackknife=False, perspective=p)
+    assert r0['chi2_5_dof'] > 50 and not r0['perspective_corrected']
+    assert r1['perspective_corrected'] and r1['perspective_dchi2'] > 1e3 and r1['chi2_5_dof'] < 1.5
+    gs = dict(parallax=254.0, pmra=6500., pmdec=-5730., rv_used_in_astrometry=0.0, radial_velocity=-724., radial_velocity_error=16.8)
+    assert D4.perspective_inputs(gs) is None                                             # a noisy DR4 RV is not used
+    gs['radial_velocity_error'] = 0.2
+    assert D4.perspective_inputs(gs)['radial_velocity'] == -724.
+    gs['rv_used_in_astrometry'] = 245.0
+    assert D4.perspective_inputs(gs)['radial_velocity'] == 245.0                         # the RV AGIS used comes first
+    p['radial_velocity'] = 0.5                                                           # too small to matter: not applied
+    r2 = D4.fit_catalog_solution(t, psi, fw, y, err, 12.0, 1.0, 0.0, k=1.0, run_jackknife=False, perspective=p)
+    assert not r2['perspective_corrected'] and r2['chi2_5_dof'] == r0['chi2_5_dof']
+
+
 def _epochs(n=90, seed=1):
     rng = np.random.default_rng(seed)
     t = np.sort(rng.uniform(-2.68, 2.6, n))           # the DR4 span, in years from J2017.5

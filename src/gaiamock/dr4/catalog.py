@@ -16,11 +16,17 @@ tentative_parallax_bias from DR4 gaia_source, and returns the catalog columns:
     P <= 1000 d: dBIC >= 10 and dBIC + Delta chi2_alt >= 90; P > 1000 d: dBIC_h3 >= 10; Delta chi2_alt >= 5 when the runner-up
     is a distinct period;
   5 for catalog solutions with P > 1000 d, posterior sampling (long_period.py) and the long-period flag;
-  6 the parallax zero point (filled where DR4 gives none), f_M, and the flag bits (flag_bits()).
+  6 the parallax zero point (filled where DR4 gives none), f_M, and the flag bits (flag_bits());
+  7 the absolute-magnitude cut (catalog v2.2): M_G,fit = G + 5 log10(parallax_fitted / 100 mas) <= 22, without extinction. No
+    reliable DR4 source is fainter; solutions above it are faint sources with few transits whose epochs mix two or three stars
+    0.2-1.4 arcsec apart, which the orbit absorbs with an impossible parallax.
 
-Every step uses the kept epochs after clipping, except the triage. The result is in_catalog = first_pass and rule_A.
+Every step uses the kept epochs after clipping, except the triage. The result is in_catalog = first_pass and rule_A and
+M_G,fit <= 22.
 The functions are the production code of catalog v2 (refit v4, provenance c3acab2e8c59b1d6), which used P_min = 1 d inside
 500 pc. Catalog v1 (refit v3, provenance c5ab4f314c6711b4) used 300 pc; set PLX_PMIN1 = 1000 / 300 to reproduce it.
+Catalog v2.2 also corrects the epochs of 8 nearby sources for perspective acceleration (fit_catalog_solution, perspective)
+and removes 202 solutions with M_G,fit > 22 (step 7).
 Catalog v2.1 refit two sets of sources with the same code: stars with G < 6, with epochs reduced with the gate-4 rule
 (gaiamock.dr4.epochs, gate4=True) and k from the adaptive map (k_origin 10), and sources with G >= 6 that had k = 1 in v2
 because the k table has no value for them, with k from the adaptive map (k_origin 11). k_for_fit and fit_source follow v2.1.
@@ -37,6 +43,8 @@ from . import scan_test as sas
 from .uncertainties import k_for_fit, read_table
 
 CHI2NU5_MIN = 1.30                   # triage: fit an orbit if chi2_nu of the five-parameter solution exceeds this
+MG_FIT_MAX = 22.0                    # catalog v2.2: drop solutions whose fitted parallax implies M_G > 22 (no extinction)
+PERSPECTIVE_DCHI2_MIN = 1.0          # correct for perspective acceleration if the correction is worth more than this in chi2
 PLX_PMIN1, PLX_SNR_PMIN1 = 1000.0 / 500.0, 5.0      # P_min = 1 d inside 500 pc (five-parameter parallax), else 10 d
                                                     # (catalog v2; catalog v1 used 1000 / 300)
 OPTIONS = dict(verbose=False, show_residuals=False, binned=True, ruwe_min=0.0, skip_acceleration=True,
@@ -80,6 +88,13 @@ def triage(t, psi, pf, y, e):
     X = np.column_stack([np.sin(psi), t * np.sin(psi), np.cos(psi), t * np.cos(psi), pf]) / e[:, None]; r = y / e
     r = r - X @ np.linalg.lstsq(X, r, rcond=None)[0]
     return n, vis, float(r @ r / (n - 5))
+
+
+def perspective_dchi2(t, psi, pf, s, e):
+    '''chi2 of the perspective correction s [mas] that a five-parameter fit leaves (e: rescaled errors)'''
+    X = np.column_stack([np.sin(psi), t * np.sin(psi), np.cos(psi), t * np.cos(psi), pf]) / e[:, None]; r = s / e
+    r = r - X @ np.linalg.lstsq(X, r, rcond=None)[0]
+    return float(r @ r)
 
 
 def five_param(t, psi, pf, y, e):
@@ -361,7 +376,7 @@ def flag_bits(r, jack_frac=np.nan, ipd_frac_multi_peak=None):
 
 # ------------------------------------------------------------------------------------------------- one source, end to end
 def fit_catalog_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, phot_g_mean_mag, bp_rp, tentative_parallax_bias,
-                         source_id=0, ipd_frac_multi_peak=None, k=None, run_jackknife='auto'):
+                         source_id=0, ipd_frac_multi_peak=None, k=None, run_jackknife='auto', perspective=None):
     '''
     Fit one source as for the DR4 orbit catalog and return the catalog columns as a dict.
 
@@ -375,8 +390,15 @@ def fit_catalog_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, phot_g_mea
         catalog); None (the default, e.g. for simulated sources) means no image-parameter information: bit 2 is not set.
     run_jackknife: 'auto' runs the jackknife (about 30x the cost of one fit) for catalog solutions with f_M > 1, as the catalog
         does; True or False to force it.
+    perspective: None, or dict(parallax, pmra, pmdec, radial_velocity) from gaia_source (gaiamock.dr4.epochs.perspective_inputs:
+        the radial velocity AGIS used if nonzero, else a DR4 radial velocity with an error < 5 km/s). As in the catalog (v2.2), the epochs are
+        then corrected for perspective acceleration (epochs.perspective_correction) if the correction is worth more than
+        PERSPECTIVE_DCHI2_MIN = 1 in chi2 after a five-parameter fit (result keys perspective_dchi2, perspective_corrected);
+        this applies to 132 of the 434 million fitted sources, 8 of them catalog rows, so that all other rows are unchanged.
+        Set PERSPECTIVE_DCHI2_MIN = 0 to always correct.
 
-    Main keys: status, in_catalog (= first_pass and rule_A), first_pass (passes the basic cuts), rule_A, period_days,
+    Main keys: status, in_catalog (= first_pass and rule_A and M_G_fit <= MG_FIT_MAX), first_pass (passes the basic cuts), rule_A,
+    M_G_fit (G + 5 log10(parallax_fitted_mas / 100), the absolute-magnitude cut of catalog v2.2), period_days,
     eccentricity, a0_mas, a0_over_error, parallax_fitted_mas, parallax_over_error, parallax_bias_mas,
     parallax_corrected_mas, mass_function_msun, flag_bits, flag, plus every column of the catalog that depends on the fit
     (see the catalog README), and
@@ -394,9 +416,18 @@ def fit_catalog_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, phot_g_mea
     else:
         k, k_origin = float(k), 7
     bias, bias_missing = fill_parallax_bias(tentative_parallax_bias, phot_g_mean_mag, bp_rp)
+    p_dchi2, p_corr = np.nan, False
+    if perspective is not None and len(arr[0]) >= 6:
+        from .epochs import perspective_correction
+        s = perspective_correction(arr[0], arr[1], arr[2], **perspective)
+        if np.all(np.isfinite(s)):
+            p_dchi2 = perspective_dchi2(arr[0], arr[1], arr[2], s, arr[4] * k)
+            if p_dchi2 > PERSPECTIVE_DCHI2_MIN:
+                arr[3] = arr[3] - s; p_corr = True
     n, vis, c5 = triage(arr[0], arr[1], arr[2], arr[3], arr[4] * k)
     covered = n >= 13 and vis >= 12
-    r = dict(source_id=int(source_id), k=k, k_origin=k_origin, bias_missing=bias_missing, chi2_5_dof=c5, triage_pass=bool(covered and c5 > CHI2NU5_MIN))
+    r = dict(source_id=int(source_id), k=k, k_origin=k_origin, bias_missing=bias_missing, chi2_5_dof=c5, triage_pass=bool(covered and c5 > CHI2NU5_MIN),
+             perspective_dchi2=p_dchi2, perspective_corrected=p_corr)
     if not r['triage_pass']:
         r.update(status='insufficient_coverage' if not covered else 'below_triage', n_epochs=n, visibility_periods=vis, first_pass=False,
                  rule_A=False, in_catalog=False, parameters=np.full(12, np.nan))
@@ -406,7 +437,9 @@ def fit_catalog_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, phot_g_mea
     fit_bias = 0. if bias_missing else bias
     x = fit_and_cut(*arr, k, fit_bias, source_id)
     r.update(x)
-    r['in_catalog'] = bool(r['first_pass'] and r['rule_A'])
+    with np.errstate(invalid='ignore', divide='ignore'):
+        r['M_G_fit'] = float(phot_g_mean_mag) + 5 * np.log10(r['parallax_fitted_mas'] / 100.) if r['status'].startswith('orbital') else np.nan
+    r['in_catalog'] = bool(r['first_pass'] and r['rule_A'] and r['M_G_fit'] <= MG_FIT_MAX)
     r['parallax_bias_mas'] = bias
     if r['status'].startswith('orbital'):
         r['parallax_corrected_mas'] = r['parallax_fitted_mas'] - bias
@@ -433,10 +466,10 @@ def fit_catalog_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, phot_g_mea
 def fit_source(source_id, run_jackknife='auto', verbose=True):
     '''
     Download the DR4 epoch astrometry and gaia_source row of one source from the ESA archive, reduce the epochs (with the
-    gate-4 rule if G < 6, as the catalog), and fit them as for the catalog. Returns (result dict of fit_catalog_solution,
+    gate-4 rule if G < 6, as the catalog), and fit them as for the catalog (with the perspective-acceleration rule). Returns (result dict of fit_catalog_solution,
     epochs dict, gaia_source dict).
     '''
-    from .epochs import download_epoch_astrometry, query_gaia_source, reduce_epoch_astrometry, GATE4_G_MAX
+    from .epochs import download_epoch_astrometry, query_gaia_source, reduce_epoch_astrometry, perspective_inputs, GATE4_G_MAX
     gs = query_gaia_source(source_id)
     gate4 = bool(np.isfinite(gs['phot_g_mean_mag']) and gs['phot_g_mean_mag'] < GATE4_G_MAX)
     ep = reduce_epoch_astrometry(download_epoch_astrometry(source_id), gate4=gate4)
@@ -446,5 +479,5 @@ def fit_source(source_id, run_jackknife='auto', verbose=True):
                                                             '; gate-4 rule: %d CCDs accepted' % ep['n_gate4_ccds'] if gate4 else ''))
     r = fit_catalog_solution(ep['t_ast_yr'], ep['psi'], ep['plx_factor'], ep['ast_obs'], ep['ast_err'], gs['phot_g_mean_mag'], gs['bp_rp'],
                              gs['tentative_parallax_bias'], source_id=source_id, ipd_frac_multi_peak=gs['ipd_frac_multi_peak'],
-                             run_jackknife=run_jackknife)
+                             run_jackknife=run_jackknife, perspective=perspective_inputs(gs))
     return r, ep, gs

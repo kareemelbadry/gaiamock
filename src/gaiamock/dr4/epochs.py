@@ -14,6 +14,10 @@ For each transit:
      remain;
   5. average the rest with inverse-variance weights: the AL position, its formal error 1 / sqrt(sum 1/sigma^2), the scan
      angle (circular mean) and the barycentric observation time; the AL parallax factor is the transit's.
+Perspective acceleration: the epoch astrometry gives positions relative to a fixed reference point, so the motion of nearby
+stars with large radial velocities curves away from the linear model of the fit. perspective_correction() gives the part
+that depends on the radial velocity; the catalog (v2.2) subtracts it where it matters (see catalog.fit_catalog_solution).
+
 Transits are then de-duplicated on transit_id and sorted by time. Times are in years from J2017.5 (JD 2457936.875, TCB),
 the reference epoch of DR4. The formal errors returned here must be multiplied by k(G, BP-RP) (gaiamock.dr4.uncertainties)
 before fitting; gaiamock.dr4.fit_catalog_solution does this.
@@ -118,6 +122,27 @@ def _flag(v):
     return bool(v)
 
 
+MAS_PER_RAD = 180 / np.pi * 3600e3
+AU_KMS_YR = 4.740470446             # km/s per au/yr
+
+
+def perspective_correction(t_ast_yr, psi, plx_factor, parallax, pmra, pmdec, radial_velocity):
+    '''
+    AL displacement [mas] caused by the radial motion of a source, which the linear model of the fit does not include. To
+    second order in the small quantities, the exact local-plane coordinates of a source in uniform space motion (Gaia DR4
+    astrometric solution paper, Eq. D.1) are those of the linear model divided by 1 + tau mu_r, where mu_r = v_r parallax / A_u
+    is the radial proper motion and tau the time from J2017.5, so
+        delta_AL = -tau mu_r [tau (pmra sin psi + pmdec cos psi) + parallax plx_factor].
+    The first term is the perspective acceleration (-tau^2 mu mu_r), the second the change of the parallax with distance.
+    Subtract delta_AL from ast_obs. Second-order terms that do not depend on v_r are omitted: they are below 0.03 mas even for
+    Kapteyn's star (chi2 < 0.4 over DR4).
+    parallax [mas], pmra, pmdec [mas/yr]: gaia_source; radial_velocity [km/s]: see perspective_inputs.
+    '''
+    t, psi = np.asarray(t_ast_yr, float), np.asarray(psi, float)
+    mu_r = float(radial_velocity) * float(parallax) / AU_KMS_YR / MAS_PER_RAD          # 1/yr
+    return -t * mu_r * (t * (float(pmra) * np.sin(psi) + float(pmdec) * np.cos(psi)) + float(parallax) * np.asarray(plx_factor, float))
+
+
 def gate4_flags(ccd_proc_flags, gates):
     '''
     The gate-4 rule: ccd_proc_flags of one transit (length 10: SM, AF1-AF9) with bits 4 and 6 cleared for the AF CCDs observed
@@ -193,7 +218,22 @@ def download_epoch_astrometry(source_id, retries=4, wait=20, verbose=False):
 
 
 GAIA_SOURCE_COLUMNS = ('source_id', 'ra', 'dec', 'phot_g_mean_mag', 'bp_rp', 'parallax', 'parallax_error', 'tentative_parallax_bias',
+                       'pmra', 'pmdec', 'radial_velocity', 'radial_velocity_error', 'rv_used_in_astrometry',
                        'ruwe', 'ipd_frac_multi_peak', 'ipd_frac_odd_win', 'ipd_gof_harmonic_amplitude', 'visibility_periods_used')
+
+
+RV_ERROR_MAX = 5.0                  # km/s: DR4 radial velocities used for the perspective correction when AGIS used none
+
+
+def perspective_inputs(gs):
+    '''the perspective argument of fit_catalog_solution from a gaia_source row (dict), as in the catalog: parallax, pmra, pmdec and
+    the radial velocity, rv_used_in_astrometry (the value AGIS used) if nonzero, else radial_velocity if radial_velocity_error <
+    RV_ERROR_MAX (this excludes, e.g., spurious RVS velocities of white dwarfs); None if any of them is missing'''
+    rv = gs.get('rv_used_in_astrometry', np.nan)
+    if not (np.isfinite(rv) and rv != 0):
+        rv = gs.get('radial_velocity', np.nan) if gs.get('radial_velocity_error', np.inf) < RV_ERROR_MAX else np.nan
+    out = dict(parallax=gs.get('parallax', np.nan), pmra=gs.get('pmra', np.nan), pmdec=gs.get('pmdec', np.nan), radial_velocity=rv)
+    return out if all(np.isfinite(v) for v in out.values()) else None
 
 
 def query_gaia_source(source_id, columns=GAIA_SOURCE_COLUMNS):
