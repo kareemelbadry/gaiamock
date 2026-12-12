@@ -23,6 +23,29 @@ def test_k_for_fit_fallbacks():
     assert D4.k_for_fit(15.0, np.nan)[1] == U.ORIGIN_GRID_NO_COLOR
 
 
+def test_k_for_fit_adaptive():
+    t = U.read_table('k_adaptive.csv')
+    # G < 6: the adaptive map (calibrated on gate-4 epochs), the value of the cell without interpolation
+    for j in np.flatnonzero(t['g_lo'] < 6)[::37]:
+        assert D4.k_for_fit(t['g_lo'][j] + 0.05, t['bp_rp_lo'][j] + 0.05) == (t['k'][j], U.ORIGIN_BRIGHT_GATE4)
+        assert D4.k_for_fit(t['g_lo'][j] + 0.001, t['bp_rp_lo'][j] + 0.099) == (t['k'][j], U.ORIGIN_BRIGHT_GATE4)
+    # G >= 6: the k table where it has a value (its own cells equal the map's unmerged cells), else the adaptive map
+    g, c = t['g_lo'] + 0.05, t['bp_rp_lo'] + 0.05
+    main = t['g_lo'] >= 6
+    table = D4.epoch_error_scale(g, c)
+    unmerged = main & (t['level'] == 1)
+    np.testing.assert_allclose(table[unmerged], t['k'][unmerged], rtol=1e-12)
+    empty = np.flatnonzero(main & ~np.isfinite(table))
+    assert len(empty) > 100
+    for j in empty[::23]:
+        assert D4.k_for_fit(g[j], c[j]) == (t['k'][j], U.ORIGIN_ADAPTIVE)
+    np.testing.assert_array_equal(D4.k_adaptive(g[empty], c[empty]), t['k'][empty])
+    # outside both: k = 1
+    assert D4.k_for_fit(21.5, 1.0) == (1.0, U.ORIGIN_UNITY_OUTSIDE_GRID)
+    assert D4.k_for_fit(2.5, 1.0) == (1.0, U.ORIGIN_UNITY_OUTSIDE_GRID)
+    assert np.isnan(D4.k_adaptive(5.0, np.nan))
+
+
 def _transit(y, err, flags=None, used=None, blended=False, multipeak=False):
     n = 10
     return dict(blended=blended, multipeak=multipeak, used_by_agis_al=np.ones(n, bool) if used is None else used,
@@ -44,6 +67,24 @@ def test_reduce_transit():
     assert D4.reduce_transit(**_transit(np.ones(10), 0.2, multipeak=None))[1] == 'unknown_epoch_flag'
     v, _, _ = D4.reduce_transit(**_transit(np.ones(10), 0.2))
     assert np.isclose(v[1], np.radians(30.)) and v[2] == 0.5
+
+
+def test_gate4_rule():
+    flags = np.full(10, 832); flags[1] = 9040; gates = np.full(10, 4)      # a typical gate-4 transit
+    assert D4.reduce_transit(**_transit(np.ones(10), 0.2, flags=flags))[1] == 'fewer_than_3_after_validity_cosmetic'
+    f, n = D4.gate4_flags(flags, gates)
+    assert n == 9 and f[0] == 832 and f[1] == 9040 & ~0x50 and all(v == 832 & ~0x50 for v in f[2:])   # not the sky mapper
+    assert D4.reduce_transit(**_transit(np.ones(10), 0.2, flags=f))[1] == 'accepted'
+    assert D4.gate4_flags(flags | 0x400, gates)[1] == 0                   # other flag values are not changed
+    assert D4.gate4_flags(flags, np.full(10, 3))[1] == 0                  # nor other gates
+    f, n = D4.gate4_flags(np.full(10, 9024), gates)                       # 9024 and 9040 only in AF1
+    assert n == 1 and f[1] == 9024 & ~0x50 and f[2] == 9024
+    table = [dict(_transit(np.ones(10) * (1 + 0.01 * i), 0.2, flags=flags), transit_id=100 + i, gates=gates) for i in range(4)]
+    ep = D4.reduce_epoch_astrometry(table)
+    assert len(ep['t_ast_yr']) == 0 and ep['recipe'] == D4.RECIPE and ep['n_gate4_ccds'] == 0
+    ep = D4.reduce_epoch_astrometry(table, gate4=True)
+    assert len(ep['t_ast_yr']) == 4 and ep['recipe'] == D4.RECIPE_GATE4 and ep['n_gate4_ccds'] == 36
+    np.testing.assert_allclose(ep['ast_obs'], 1 + 0.01 * np.arange(4))
 
 
 def _epochs(n=90, seed=1):

@@ -4,8 +4,13 @@ gaiamock.dr4.epochs (one position per field-of-view transit).
 
 * epoch_error_scale(G, bp_rp): the factor k by which the formal epoch uncertainties must be multiplied. It was measured
   from the DR4 epoch astrometry itself: k = sqrt(41st percentile of the reduced chi2 of five-parameter fits) in 0.1 x 0.1
-  mag cells of G and BP-RP, using up to 100 random sources per cell. The catalog fits use k(G, BP-RP), with the G-only row
-  of the table for sources without BP-RP and k = 1 where the table has no value (see k_for_fit).
+  mag cells of G and BP-RP, using up to 100 random sources per cell (cells with >= 20), interpolated between cells.
+* k_adaptive(G, bp_rp): the adaptive k map of catalog v2.1, the value of the 0.1 x 0.1 mag cell, where sparse cells are
+  merged into larger blocks (up to 1.6 mag) so that they have a value too. At G < 6 it is calibrated on epochs reduced with
+  the gate-4 rule (gaiamock.dr4.epochs.gate4_flags), which the catalog uses for these stars.
+* k_for_fit(G, bp_rp): k and its origin code exactly as used for the catalog fits (v2.1): the adaptive map at G < 6;
+  epoch_error_scale at G >= 6, with the G-only row of the table for sources without BP-RP; the adaptive map where that has no
+  value; and k = 1 where neither has one.
 * formal_epoch_error(G, bp_rp): the median formal epoch uncertainty of DR4 sources in the same cells, for simulations.
   The actual scatter of the epochs is k times this.
 
@@ -15,6 +20,8 @@ import os
 from functools import lru_cache
 
 import numpy as np
+
+from .epochs import GATE4_G_MAX
 
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data')
 K_GRID_VERSION = 'epoch-k-grid-20261203-p41-n100'
@@ -28,6 +35,10 @@ ORIGIN_GRID_NO_COLOR = 9               # k from the G-only row (no BP-RP)
 ORIGIN_UNITY_MISSING_COLOR = 3         # k = 1: no BP-RP and no value in the G-only row
 ORIGIN_UNITY_OUTSIDE_GRID = 4          # k = 1: no value in the table at this G and BP-RP
 ORIGIN_UNITY_MISSING_G = 5             # k = 1: no G
+ORIGIN_BRIGHT_GATE4 = 10               # G < 6: adaptive map, calibrated on gate-4 epochs (catalog v2.1)
+ORIGIN_ADAPTIVE = 11                   # G >= 6, no value in the k table: adaptive map (catalog v2.1)
+K_ADAPTIVE_VERSION = 'adaptive-k-20261211'
+GA0, NGA = 3.0, 180                    # the adaptive map: cells from G = 3.0 to 21.0 (BP-RP as above)
 
 
 def read_table(name):
@@ -124,22 +135,62 @@ def epoch_error_scale(phot_g_mean_mag, bp_rp, no_color=True):
     '''
     k(G, BP-RP), the factor by which the formal DR4 epoch uncertainties must be multiplied; NaN where the table has no value.
     phot_g_mean_mag, bp_rp: DR4 gaia_source values (scalars or arrays). With no_color=True (the catalog setting), sources
-    without BP-RP (NaN) use the G-only row of the table.
+    without BP-RP (NaN) use the G-only row of the table. This is the table of epochs reduced without the gate-4 rule, which
+    goes with formal_epoch_error(). The catalog fits use k_for_fit(), which differs at G < 6 and where this is NaN.
     '''
     k, _ = _interpolate(_k_grid(), phot_g_mean_mag, bp_rp, no_color=no_color)
     return k.item() if not np.ndim(k) else k
 
 
+@lru_cache(maxsize=None)
+def _k_adaptive_map():
+    t = _read('k_adaptive.csv', ('g_lo', 'bp_rp_lo', 'k'))
+    m = np.full((NGA, NC), np.nan)
+    gi = np.rint(t['g_lo'] * 10).astype(int) - int(round(GA0 * 10)); ci = np.rint((t['bp_rp_lo'] - C0) * 10).astype(int)
+    m[gi, ci] = t['k']
+    return m
+
+
+def k_adaptive(phot_g_mean_mag, bp_rp):
+    '''
+    k of the adaptive map (catalog v2.1) at this G and BP-RP: the value of the 0.1 x 0.1 mag cell (no interpolation), where
+    sparse cells take the value of a larger block. NaN without BP-RP and outside the map (G 3.0-21.0, BP-RP -1.0-8.0).
+    At G < 6 the map is calibrated on epochs reduced with the gate-4 rule.
+    '''
+    g, c = np.broadcast_arrays(np.asarray(phot_g_mean_mag, float), np.asarray(bp_rp, float))
+    out = np.full(g.shape, np.nan)
+    ok = np.isfinite(g) & np.isfinite(c)
+    # the cell of the catalog lookup: floor(10 G + 1e-9) and floor(10 (BP-RP + 1) + 1e-9)
+    gi = np.zeros(g.shape, int); ci = np.zeros(g.shape, int)
+    gi[ok] = np.floor(g[ok] * 10 + 1e-9).astype(int) - int(round(GA0 * 10))
+    ci[ok] = np.floor((c[ok] - C0) * 10 + 1e-9).astype(int)
+    ok &= (gi >= 0) & (gi < NGA) & (ci >= 0) & (ci < NC)
+    out[ok] = _k_adaptive_map()[gi[ok], ci[ok]]
+    return out.item() if not np.ndim(out) else out
+
+
 def k_for_fit(phot_g_mean_mag, bp_rp):
     '''
-    (k, k_origin) exactly as used for the catalog fits: k(G, BP-RP) from the table (G-only row without BP-RP), and k = 1
-    where the table has no value, with the origin codes of the catalog column k_origin (ORIGIN_* in this module).
+    (k, k_origin) exactly as used for the catalog fits (v2.1), with the origin codes of the catalog column k_origin (ORIGIN_*
+    in this module):
+      G < 6 (GATE4_G_MAX; epochs reduced with the gate-4 rule): the adaptive map, k_origin 10;
+      otherwise k(G, BP-RP) from the table (epoch_error_scale; the G-only row without BP-RP), k_origin 8 or 9;
+      at G >= 6 where the table has no value: the adaptive map, k_origin 11;
+      k = 1 where none of these has a value (k_origin 3, 4, 5). The catalog has no orbits with k = 1 at G < 21.
+    Catalog v2 (before the bright stars and the adaptive map) used only the table and k = 1, with the same codes 3-9.
     '''
     g, c = float(phot_g_mean_mag), float(bp_rp)
+    if np.isfinite(g) and g < GATE4_G_MAX:
+        ka = k_adaptive(g, c)
+        if np.isfinite(ka):
+            return float(ka), ORIGIN_BRIGHT_GATE4
     k, origin = _interpolate(_k_grid(), g, c, no_color=True)
     k, origin = float(k), int(origin)
     if np.isfinite(k):
         return k, origin
+    ka = k_adaptive(g, c) if np.isfinite(g) and g >= GATE4_G_MAX else np.nan
+    if np.isfinite(ka):
+        return float(ka), ORIGIN_ADAPTIVE
     if not np.isfinite(g):
         return 1.0, ORIGIN_UNITY_MISSING_G
     return 1.0, (ORIGIN_UNITY_MISSING_COLOR if not np.isfinite(c) else ORIGIN_UNITY_OUTSIDE_GRID)

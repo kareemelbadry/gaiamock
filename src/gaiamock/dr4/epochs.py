@@ -6,6 +6,10 @@ For each transit:
   1. reject the transit if it is flagged blended or multipeak (or if either flag is missing);
   2. use only the AF CCDs (not the sky mapper) that AGIS used along scan (used_by_agis_al); at least 3 are required;
   3. drop CCDs with invalid values or with ccd_proc_flags & 0x50 (bits 4 and 6) set; at least 3 must remain;
+     with gate4=True (the catalog does this for sources with G < GATE4_G_MAX = 6.0), bits 4 and 6 are first cleared for gate-4
+     AF CCDs whose ccd_proc_flags are exactly 832 (AF2-AF9) or 9024 or 9040 (AF1), the values the DPAC NSS supplementary run
+     accepts for gate 4 (Gaia DR4 documentation, Sect. 11.1.3.1). Stars brighter than G ~ 6 are observed with gate 4, and
+     almost all of their AF CCDs carry these values, so without this rule every transit of a star with G < 5.5 is rejected;
   4. drop CCDs whose centroid is more than 5 sigma (their own formal error) from the median of the transit; at least 3 must
      remain;
   5. average the rest with inverse-variance weights: the AL position, its formal error 1 / sqrt(sum 1/sigma^2), the scan
@@ -28,6 +32,10 @@ CCD_VETO_MASK = 0x50
 JD_FIRST, JD_LAST = 2456941.6, 2458869.42   # first and last accepted epoch of the published DR4 epoch astrometry
 N_CCD = 10                                   # SM + AF1..AF9 per transit
 SCIENCE_KEYS = ('t_ast_yr', 'psi', 'plx_factor', 'ast_obs', 'ast_err')
+RECIPE_GATE4 = RECIPE + '+gate4'    # the recipe with the gate-4 rule (catalog v2.1, sources with G < GATE4_G_MAX)
+GATE4_G_MAX = 6.0                   # the catalog applies the gate-4 rule to sources with G < 6.0, and only to them
+GATE4_FLAGS_AF1 = (9024, 9040)      # ccd_proc_flags of gate-4 AF1 CCDs accepted by the gate-4 rule
+GATE4_FLAGS_AF = (832,)             # ... and of gate-4 AF2-AF9 CCDs (bits 6, 8, 9: cosmetic, saturation removed, window cut)
 
 
 def reduce_transit(blended, multipeak, used_by_agis_al, ccd_proc_flags, centroid_pos_al, centroid_pos_error_al,
@@ -110,20 +118,44 @@ def _flag(v):
     return bool(v)
 
 
-def reduce_epoch_astrometry(table):
+def gate4_flags(ccd_proc_flags, gates):
+    '''
+    The gate-4 rule: ccd_proc_flags of one transit (length 10: SM, AF1-AF9) with bits 4 and 6 cleared for the AF CCDs observed
+    with gate 4 whose flags are exactly GATE4_FLAGS_AF1 (AF1) or GATE4_FLAGS_AF (AF2-AF9); every other CCD is unchanged.
+    Returns (flags, number of CCDs changed).
+    '''
+    f = _ccd(ccd_proc_flags, object); g = _ccd(gates, object)
+    out = f.copy(); n = 0
+    for j in range(1, N_CCD):
+        if f[j] is None or g[j] is None or int(g[j]) != 4:
+            continue
+        v = int(f[j])
+        if (j == 1 and v in GATE4_FLAGS_AF1) or (j > 1 and v in GATE4_FLAGS_AF):
+            out[j] = v & ~CCD_VETO_MASK; n += 1
+    return out, n
+
+
+def reduce_epoch_astrometry(table, gate4=False):
     '''
     Reduce the CCD-level DR4 epoch astrometry of one source (an astropy Table from download_epoch_astrometry: one row per
     transit, DATAMODEL_STANDARD column names) to epoch-level AL astrometry.
+    gate4: apply the gate-4 rule (gate4_flags) before the CCD veto. The catalog does this for sources with G < GATE4_G_MAX
+        (recipe RECIPE_GATE4) and not for fainter ones (RECIPE); fit_source chooses accordingly.
     Returns a dict with arrays t_ast_yr [yr from J2017.5], psi [rad], plx_factor, ast_obs [mas], ast_err [mas, formal], and
-    transit_id, sorted by time, plus 'reasons' (a Counter of the outcome of every unique transit) and 'n_clipped_ccds'.
+    transit_id, sorted by time, plus 'reasons' (a Counter of the outcome of every unique transit), 'n_clipped_ccds', 'recipe'
+    and 'n_gate4_ccds' (CCDs accepted by the gate-4 rule).
     '''
-    seen, rows, reasons, clipped = {}, [], collections.Counter(), 0
+    seen, rows, reasons, clipped, n4 = {}, [], collections.Counter(), 0, 0
     for r in table:
         tid = int(r['transit_id'])
         if tid in seen:
             continue                                        # duplicate rows of the same transit
         seen[tid] = True
-        values, reason, n = reduce_transit(_flag(r['blended']), _flag(r['multipeak']), r['used_by_agis_al'], r['ccd_proc_flags'],
+        flags = r['ccd_proc_flags']
+        if gate4:
+            flags, n = gate4_flags(flags, r['gates'])
+            n4 += n
+        values, reason, n = reduce_transit(_flag(r['blended']), _flag(r['multipeak']), r['used_by_agis_al'], flags,
                                            r['centroid_pos_al'], r['centroid_pos_error_al'], r['obs_time_tcb'],
                                            r['scan_pos_angle'], r['parallax_factor_al'], r['obs_time_bary_corr'])
         reasons[reason] += 1; clipped += n
@@ -133,6 +165,7 @@ def reduce_epoch_astrometry(table):
     out = {k: np.array([v[0][i] for v in rows], float) for i, k in enumerate(SCIENCE_KEYS)}
     out['transit_id'] = np.array([v[1] for v in rows], np.int64)
     out['reasons'] = reasons; out['n_clipped_ccds'] = clipped
+    out['recipe'] = RECIPE_GATE4 if gate4 else RECIPE; out['n_gate4_ccds'] = n4
     return out
 
 

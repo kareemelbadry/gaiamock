@@ -5,7 +5,8 @@ fit_catalog_solution() takes the epoch astrometry of a source (gaiamock.dr4.epoc
 tentative_parallax_bias from DR4 gaia_source, and returns the catalog columns:
 
   1 coverage and triage: >= 13 epochs in >= 12 visibility periods (groups separated by > 4 d), and chi2_nu of the
-    five-parameter solution > 1.30 with the rescaled errors k(G, BP-RP) x formal (otherwise no orbit is fitted);
+    five-parameter solution > 1.30 with the rescaled errors k(G, BP-RP) x formal (otherwise no orbit is fitted); k from
+    gaiamock.dr4.uncertainties.k_for_fit;
   2 the orbit: gaiamock.fit_full_astrometric_cascade with the periodogram_multistart_v2 optimizer, outlier clipping of up to
     3 epochs at 4 sigma, and P_min = 1 d if the five-parameter parallax (minus the bias) is > 1000/500 mas with
     parallax/error > 5, else 10 d (the search runs to 10^4 d);
@@ -20,6 +21,9 @@ tentative_parallax_bias from DR4 gaia_source, and returns the catalog columns:
 Every step uses the kept epochs after clipping, except the triage. The result is in_catalog = first_pass and rule_A.
 The functions are the production code of catalog v2 (refit v4, provenance c3acab2e8c59b1d6), which used P_min = 1 d inside
 500 pc. Catalog v1 (refit v3, provenance c5ab4f314c6711b4) used 300 pc; set PLX_PMIN1 = 1000 / 300 to reproduce it.
+Catalog v2.1 refit two sets of sources with the same code: stars with G < 6, with epochs reduced with the gate-4 rule
+(gaiamock.dr4.epochs, gate4=True) and k from the adaptive map (k_origin 10), and sources with G >= 6 that had k = 1 in v2
+because the k table has no value for them, with k from the adaptive map (k_origin 11). k_for_fit and fit_source follow v2.1.
 '''
 import os
 import time
@@ -362,7 +366,8 @@ def fit_catalog_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, phot_g_mea
     Fit one source as for the DR4 orbit catalog and return the catalog columns as a dict.
 
     t_ast_yr, psi, plx_factor, ast_obs, ast_err: epoch astrometry from gaiamock.dr4.epochs.reduce_epoch_astrometry (ast_err
-        are the formal errors; they are multiplied by k here).
+        are the formal errors; they are multiplied by k here). As in the catalog, reduce sources with G < 6 with gate4=True:
+        k at G < 6 is calibrated on such epochs.
     phot_g_mean_mag, bp_rp, tentative_parallax_bias: from DR4 gaia_source (NaN if missing). k(G, BP-RP) follows from G and
         BP-RP unless k is given; a missing bias is filled as in the catalog.
     source_id: seeds the long-period posterior sampling (the catalog uses the source_id, so pass it to reproduce lp_*).
@@ -427,15 +432,18 @@ def fit_catalog_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, phot_g_mea
 
 def fit_source(source_id, run_jackknife='auto', verbose=True):
     '''
-    Download the DR4 epoch astrometry and gaia_source row of one source from the ESA archive, reduce the epochs, and fit them
-    as for the catalog. Returns (result dict of fit_catalog_solution, epochs dict, gaia_source dict).
+    Download the DR4 epoch astrometry and gaia_source row of one source from the ESA archive, reduce the epochs (with the
+    gate-4 rule if G < 6, as the catalog), and fit them as for the catalog. Returns (result dict of fit_catalog_solution,
+    epochs dict, gaia_source dict).
     '''
-    from .epochs import download_epoch_astrometry, query_gaia_source, reduce_epoch_astrometry
+    from .epochs import download_epoch_astrometry, query_gaia_source, reduce_epoch_astrometry, GATE4_G_MAX
     gs = query_gaia_source(source_id)
-    ep = reduce_epoch_astrometry(download_epoch_astrometry(source_id))
+    gate4 = bool(np.isfinite(gs['phot_g_mean_mag']) and gs['phot_g_mean_mag'] < GATE4_G_MAX)
+    ep = reduce_epoch_astrometry(download_epoch_astrometry(source_id), gate4=gate4)
     if verbose:
-        print('%d: %d transits, %d accepted epochs (%s)' % (source_id, sum(ep['reasons'].values()), len(ep['t_ast_yr']),
-                                                          ', '.join('%s %d' % kv for kv in ep['reasons'].items())))
+        print('%d: %d transits, %d accepted epochs (%s)%s' % (source_id, sum(ep['reasons'].values()), len(ep['t_ast_yr']),
+                                                            ', '.join('%s %d' % kv for kv in ep['reasons'].items()),
+                                                            '; gate-4 rule: %d CCDs accepted' % ep['n_gate4_ccds'] if gate4 else ''))
     r = fit_catalog_solution(ep['t_ast_yr'], ep['psi'], ep['plx_factor'], ep['ast_obs'], ep['ast_err'], gs['phot_g_mean_mag'], gs['bp_rp'],
                              gs['tentative_parallax_bias'], source_id=source_id, ipd_frac_multi_peak=gs['ipd_frac_multi_peak'],
                              run_jackknife=run_jackknife)
