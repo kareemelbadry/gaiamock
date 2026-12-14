@@ -6,8 +6,8 @@ from the best fit, and returns percentiles of P, a0 and f_m. The flag (long_peri
 
     a0 / sigma (sampled) = median(a0) / [half of the 16-84 percentile range of a0]  <  A0E_MIN = 3 .
 
-Target: prior uniform in f = 1/P over [1/Pmax, 1/Pmin], uniform in e (0-1) and in phi; likelihood exp(-chi2/2) at the best-fitting nine
-linear parameters (as gaiamock.generate_prior_samples and get_astrometric_likelihoods). Pmin = min(1000, 0.7 P_fit), Pmax = max(10000, 2.5 P_fit) d.
+Target: prior uniform in f = 1/P over [1/Pmax, 1/Pmin], uniform in e (0-1) and in phi; likelihood exp(-chi2/2) profiled over the nine
+linear parameters and the template amplitude when selected. Pmin = min(1000, 0.7 P_fit), Pmax = max(10000, 2.5 P_fit) d.
 Proposals (importance sampling; all draws are weighted by prior x likelihood / mixture of every proposal used):
   1. N_LOC draws from a Student-t (nu = 4) at the best fit with 1.5 x the Hessian widths, and N_BR draws from the prior at f < f_fit + 4 sigma_f;
   2. two rounds of N_AD draws from NCEN Student-t kernels centered on draws resampled by weight, each with the local weighted covariance;
@@ -72,18 +72,21 @@ def _kepler_bracketed(M, e):
     return E
 
 
-def _design(t, psi, pf, P, phi, ec):
-    """(1, N, 9) design matrix: ra, pmra, dec, pmdec, plx, B, G, A, F"""
+def _design(t, psi, pf, P, phi, ec, template=None):
+    """Linear model with columns ra, pmra, dec, pmdec, plx, [alpha], B, G, A, F"""
     E = _kepler_bracketed(2 * pi * t[None] * 365.25 / P - phi, np.array([[ec]]))
     X, Y = np.cos(E) - ec, np.sqrt(1 - ec**2) * np.sin(E)
     s, c, o = np.sin(psi), np.cos(psi), np.ones((1, len(t)))
-    return np.stack([o * s, o * (t * s), o * c, o * (t * c), o * pf, X * s, Y * s, X * c, Y * c], axis=2)[0]
+    base = [o * s, o * (t * s), o * c, o * (t * c), o * pf]
+    if template is not None:
+        base.append(o * template)
+    return np.stack(base + [X * s, Y * s, X * c, Y * c], axis=2)[0]
 
 
-def nonlinear_covariance(t, psi, pf, y, e, P, phi, ec):
+def nonlinear_covariance(t, psi, pf, y, e, P, phi, ec, template=None):
     """covariance of (f, e, phi) at the best fit, marginalized over the linear parameters (Gauss-Newton)"""
     f = 1 / P
-    D = _design(t, psi, pf, P, phi, ec) / e[:, None]
+    D = _design(t, psi, pf, P, phi, ec, template) / e[:, None]
     sc = np.sqrt((D**2).sum(0))
     Q, R = np.linalg.qr(D / sc)
     mu = np.linalg.solve(R, Q.T @ (y / e)) / sc
@@ -95,7 +98,7 @@ def nonlinear_covariance(t, psi, pf, y, e, P, phi, ec):
         for sgn in (1, -1):
             x = x0.copy()
             x[j] += sgn * h[j]
-            m.append(_design(t, psi, pf, 1 / x[0], x[2], x[1]) @ mu / e)
+            m.append(_design(t, psi, pf, 1 / x[0], x[2], x[1], template) @ mu / e)
         J.append((m[0] - m[1]) / (2 * h[j]))
     J = np.array(J).T
     J = J - Q @ (Q.T @ J)
@@ -104,6 +107,21 @@ def nonlinear_covariance(t, psi, pf, y, e, P, phi, ec):
 
 
 def _lnlike(a, P, phi, ec, c_funcs):
+    if len(a) == 6:
+        # Project out the six fixed columns once per batch, then fit the four
+        # Thiele-Innes coefficients at every sampled P, phi and eccentricity.
+        t, psi, pf, y, e, template = a
+        s, c = np.sin(psi)/e, np.cos(psi)/e
+        Q, _ = np.linalg.qr(np.c_[s, t*s, c, t*c, pf/e, template/e])
+        r = y/e - Q @ (Q.T @ (y/e))
+        E = _kepler(2*pi*t[None]*365.25/P[:, None] - phi[:, None], ec[:, None])
+        X, Y = np.cos(E) - ec[:, None], np.sqrt(1 - ec**2)[:, None]*np.sin(E)
+        B = np.stack([X*s, Y*s, X*c, Y*c], axis=2)
+        B -= Q @ (Q.T @ B)
+        BT = B.transpose(0, 2, 1)
+        h = np.linalg.solve(BT @ B, (BT @ r)[..., None])
+        resid = r - (B @ h)[..., 0]
+        return -.5 * np.sum(resid**2, axis=1)
     o = np.empty(len(P))
     v = lambda x: ctypes.c_void_p(x.ctypes.data)
     c_funcs.get_likelihoods_astrometry(ctypes.c_int(len(a[0])), ctypes.c_int(len(P)), *[v(x) for x in a], *[v(x) for x in (P, phi, ec)], v(o))
@@ -159,7 +177,7 @@ def draw(a, P0, phi0, e0, x20, rng, c_funcs):
     V, f0, fl, fu = 1 / lo - 1 / hi, 1 / P0, 1 / hi, 1 / lo
     D, c0, n_loc, n_br = np.array([V, 1., 1.]), np.array([[f0, e0, phi0]]), N_LOC, N_BR
     try:
-        cov = nonlinear_covariance(*a, P0, phi0, e0)
+        cov = nonlinear_covariance(*a[:5], P0, phi0, e0, *a[5:])
         sg = np.sqrt(np.diag(cov))
         k = np.minimum(1, np.array([V / 3, .3, 1.5]) / (1.5 * sg))
         L = np.linalg.cholesky(cov * 2.25 * np.outer(k, k))[None]
@@ -219,13 +237,16 @@ def _wquantile(x, w, q):
 
 def summarize(a, Z, w, P0, rng, bias=0., K=K, nlin=NLIN):
     """percentiles from K equal-weight draws; bias = parallax zero point subtracted before computing f_m [mas]"""
-    t, psi, pf, y, e = a
+    t, psi, pf, y, e = a[:5]
     cw = np.cumsum(w)
     ix, c = np.unique(np.searchsorted(cw / cw[-1], (rng.random() + np.arange(K)) / K).clip(0, len(w) - 1), return_counts=True)
     P, ec = 1 / Z[ix, 0], Z[ix, 1]
     E = _kepler(2 * pi * t[None] * 365.25 / P[:, None] - Z[ix, 2][:, None], ec[:, None])
     X, Yy, s, co, yy = np.cos(E) - ec[:, None], np.sqrt(1 - ec**2)[:, None] * np.sin(E), np.sin(psi) / e, np.cos(psi) / e, y / e
-    Q, R = np.linalg.qr(np.c_[s, t * s, co, t * co, pf / e])
+    base = np.c_[s, t * s, co, t * co, pf / e]
+    if len(a) == 6:
+        base = np.column_stack([base, a[5] / e])
+    Q, R = np.linalg.qr(base)
     D4 = np.stack([X * s, Yy * s, X * co, Yy * co], axis=2)
     QD, Qy = np.matmul(Q.T[None], D4), Q.T @ yy
     M = np.matmul(D4.transpose(0, 2, 1), D4) - np.matmul(QD.transpose(0, 2, 1), QD)
@@ -247,10 +268,12 @@ def summarize(a, Z, w, P0, rng, bias=0., K=K, nlin=NLIN):
     return [qa[1] / (.5 * (qa[2] - qa[0])), *qa, *qp, *qf, c[P > 1.3 * P0].sum() / K]
 
 
-def sample_orbit(t, psi, pf, y, e, P, phi, ecc, chi2, c_funcs, source_id=0, bias=0.):
+def sample_orbit(t, psi, pf, y, e, P, phi, ecc, chi2, c_funcs, source_id=0, bias=0., template=None):
     """t [yr], psi [rad], parallax factor, AL position and scaled error [mas]; (P, phi, ecc, chi2) of the best fit. The generator is
     seeded with the source_id, so results are reproducible. Returns a dict with the keys COLUMNS."""
     a = [np.ascontiguousarray(v, float) for v in (t, psi, pf, y, e)]
+    if template is not None:
+        a.append(np.ascontiguousarray(template, float))
     rng = np.random.default_rng(int(source_id))
     Z, w, ess, db = draw(a, P, phi % (2 * pi), ecc, chi2, rng, c_funcs)
     return dict(zip(COLUMNS, [ess, len(Z), db] + summarize(a, Z, w, P, rng, bias)))

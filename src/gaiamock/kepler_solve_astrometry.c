@@ -1075,14 +1075,14 @@ void run_astfit_periodogram_multistart_gsl(double* t_ast_yr, double* psi, double
 /* ---------------------------------------------------------------------------------------------
    Fast evaluation of chi2(P, phi_p, ecc) for the optimizers.
 
-   The 9-parameter linear model has 5 columns (offsets, proper motions, parallax) that do not
-   depend on (P, phi_p, ecc). AstfitWorkspace whitens them and orthonormalizes them once per source,
+   The offsets, proper motions, parallax and optional DR4 template do not depend on (P, phi_p, ecc).
+   AstfitWorkspace whitens these columns and orthonormalizes them once per source,
    and stores the whitened data with those columns projected out. Each chi2 evaluation then only
    builds the 4 Thiele-Innes columns, orthogonalizes them against the fixed ones (classical
    Gram-Schmidt with one re-orthogonalization pass), and returns the squared norm of the updated
    residual. There are no GSL calls or allocations per evaluation. Orbital columns that are
    numerically degenerate (e.g. P >> the time baseline) are dropped, which gives the
-   minimum-norm projection rather than an ill-conditioned 9x9 solve.
+   minimum-norm projection rather than an ill-conditioned linear solve.
 
    With reject_outlier, the epoch with the largest residual is removed using the exact
    delete-one identity chi2_(-i) = chi2 - r_i^2 / (1 - h_ii), where h_ii is the leverage of epoch
@@ -1094,6 +1094,7 @@ void run_astfit_periodogram_multistart_gsl(double* t_ast_yr, double* psi, double
 
 typedef struct {
     int n, reject, nfix;
+    const double *extra_column;  /* optional sixth fixed column (DR4 field calibration) */
     double *a;      /* 2*PI*t*365.25 */
     double *sw, *cw;/* sin(psi)/err, cos(psi)/err */
     double *Q;      /* nfix*n orthonormal fixed columns */
@@ -1150,13 +1151,14 @@ static double ws_orth(double* v, const double* Q, int nq, int n) {
     return nrm / nrm0;
 }
 
-/* Fill w for one source. Epoch `skip` (if >= 0) gets zero weight. */
-static void ws_build(AstfitWorkspace* w, double* t, double* psi, double* pf, double* y, double* err, int n, int reject, int skip) {
+/* Reserve room in Q for up to six columns. Fill w for one source. Epoch `skip` (if >= 0) gets zero weight. */
+static void ws_build(AstfitWorkspace* w, double* t, double* psi, double* pf, double* y, double* err, int n, int reject, int skip, const double* extra_column) {
+    w->extra_column = extra_column;
     w->n = n; w->reject = reject;
     w->t = t; w->psi = psi; w->pf = pf; w->y = y; w->err = err;
-    double* buf = (double*)malloc(sizeof(double) * (long)n * 15);
+    double* buf = (double*)malloc(sizeof(double) * (long)n * 16);
     w->a = buf; w->sw = buf + n; w->cw = buf + 2 * n; w->Q = buf + 3 * n;
-    w->r0 = buf + 8 * n; w->h0 = buf + 9 * n; w->Qo = buf + 10 * n; w->res = buf + 14 * n;
+    w->r0 = buf + 9 * n; w->h0 = buf + 10 * n; w->Qo = buf + 11 * n; w->res = buf + 15 * n;
     double tmin = t[0], tmax = t[0];
     for (int j = 0; j < n; j++) {
         double iw = (j == skip) ? 0.0 : 1.0 / err[j];
@@ -1169,7 +1171,7 @@ static void ws_build(AstfitWorkspace* w, double* t, double* psi, double* pf, dou
     }
     w->tspan = (tmax - tmin) * 365.25;
     int nq = 0;
-    for (int c = 0; c < 5; c++) {
+    for (int c = 0; c < (extra_column ? 6 : 5); c++) {
         double* v = w->Q + (long)nq * n;
         for (int j = 0; j < n; j++) {
             switch (c) {
@@ -1177,7 +1179,8 @@ static void ws_build(AstfitWorkspace* w, double* t, double* psi, double* pf, dou
                 case 1: v[j] = t[j] * w->sw[j]; break;
                 case 2: v[j] = w->cw[j]; break;
                 case 3: v[j] = t[j] * w->cw[j]; break;
-                default: v[j] = (j == skip) ? 0.0 : pf[j] / err[j];
+                case 4: v[j] = (j == skip) ? 0.0 : pf[j] / err[j]; break;
+                default: v[j] = (j == skip) ? 0.0 : extra_column[j] / err[j];
             }
         }
         if (ws_orth(v, w->Q, nq, n) > 1e-10) {
@@ -1195,9 +1198,9 @@ static void ws_build(AstfitWorkspace* w, double* t, double* psi, double* pf, dou
     }
 }
 
-static AstfitWorkspace* astfit_workspace_create(double* t, double* psi, double* pf, double* y, double* err, int n, int reject) {
+static AstfitWorkspace* astfit_workspace_create(double* t, double* psi, double* pf, double* y, double* err, int n, int reject, const double* extra_column) {
     AstfitWorkspace* w = (AstfitWorkspace*)malloc(sizeof(AstfitWorkspace));
-    ws_build(w, t, psi, pf, y, err, n, reject, -1);
+    ws_build(w, t, psi, pf, y, err, n, reject, -1, extra_column);
     return w;
 }
 
@@ -1367,7 +1370,7 @@ static inline void kepler_cos_sin_orvara(const KeplerOrvaraTable* T, double Mi, 
 
 /* Everything one Schur-complement chi2 evaluation produces. B (4n) and r (n) are required; cE and sE (n each) may be
    NULL. The Levenberg-Marquardt normal equations (lm_state_normal) are computed from these. */
-typedef struct { int ok; double P, phi, e, beta[4], G[5][4], Lc[4][4]; double *cE, *sE, *B, *r; } SchurState;
+typedef struct { int ok; double P, phi, e, beta[4], G[6][4], Lc[4][4]; double *cE, *sE, *B, *r; } SchurState;
 
 /* The Schur-complement solve at (P, phi_p, ecc): fills s (orbital columns B, G = Q^T B, the Cholesky factor Lc of
    S = B^T B - G^T G, the coefficients beta, the residual r and, if s->cE is not NULL, cos E and sin E), and returns
@@ -1425,7 +1428,7 @@ static int ws_schur_solve(AstfitWorkspace* w, double P, double phi_p, double ecc
         beta[c] = v / Lc[c][c];
     }
     /* residual = r0 - (B - Q G) beta */
-    double gam[5] = {0};
+    double gam[6] = {0};
     for (int k = 0; k < nf; k++) gam[k] = G[k][0] * beta[0] + G[k][1] * beta[1] + G[k][2] * beta[2] + G[k][3] * beta[3];
     double chi2 = 0.0, rw = 0.0;
     int worst = 0;
@@ -1484,7 +1487,7 @@ static double astfit_workspace_chi2(AstfitWorkspace* w, double P, double phi_p, 
     if (denom > 1e-10 && isfinite(denom)) return chi2 - rw / denom;
     /* epoch with leverage ~1: refit explicitly without it */
     AstfitWorkspace m;
-    ws_build(&m, w->t, w->psi, w->pf, w->y, w->err, n, 0, worst);
+    ws_build(&m, w->t, w->psi, w->pf, w->y, w->err, n, 0, worst, w->extra_column);
     double c2 = ws_chi2_all(&m, P, phi_p, ecc, &nor);
     free(m.a);
     return c2;
@@ -1499,7 +1502,7 @@ static double astfit_workspace_periodogram(AstfitWorkspace* w, double P) {
 
 /* Same as get_chi2_astrometry()[0] (or get_chi2_astrometry_reject_outliers()[0]), via the fast path. */
 double get_chi2_astrometry_fast(int n_obs, double *t_ast_yr, double *psi, double *plx_factor, double *ast_obs, double *ast_err, double P, double phi_p, double ecc, int reject_outlier) {
-    AstfitWorkspace* w = astfit_workspace_create(t_ast_yr, psi, plx_factor, ast_obs, ast_err, n_obs, reject_outlier);
+    AstfitWorkspace* w = astfit_workspace_create(t_ast_yr, psi, plx_factor, ast_obs, ast_err, n_obs, reject_outlier, NULL);
     double chi2 = astfit_workspace_chi2(w, P, phi_p, ecc);
     astfit_workspace_free(w);
     return chi2;
@@ -1508,7 +1511,7 @@ double get_chi2_astrometry_fast(int n_obs, double *t_ast_yr, double *psi, double
 /* chi2 at n_eval points (P[i], phi_p[i], ecc[i]) evaluated in order on one workspace, as the
    optimizers do. Exposed for testing. */
 void get_chi2_astrometry_fast_sequence(int n_obs, double *t_ast_yr, double *psi, double *plx_factor, double *ast_obs, double *ast_err, int n_eval, double *P, double *phi_p, double *ecc, int reject_outlier, double *chi2_out) {
-    AstfitWorkspace* w = astfit_workspace_create(t_ast_yr, psi, plx_factor, ast_obs, ast_err, n_obs, reject_outlier);
+    AstfitWorkspace* w = astfit_workspace_create(t_ast_yr, psi, plx_factor, ast_obs, ast_err, n_obs, reject_outlier, NULL);
     for (int i = 0; i < n_eval; i++) chi2_out[i] = astfit_workspace_chi2(w, P[i], phi_p[i], ecc[i]);
     astfit_workspace_free(w);
 }
@@ -1590,7 +1593,7 @@ static void ws_polish_logp(AstfitWorkspace* w, double* L, double* U, double* x, 
    This is the same search as run_astfit_periodogram_multistart_config_gsl(), evaluated with
    the fast objective above. results[0:4] = P, phi_p, e, chi2. */
 void run_astfit_periodogram_multistart_config(double* t_ast_yr, double* psi, double *plx_factor, double* ast_obs, double* ast_err, double* L, double* U, double* results, int n_obs, int reject_outlier, int n_period, int n_short_period, int n_ecc_phase, int max_periods_keep, int max_starts, int use_full_nm) {
-    AstfitWorkspace* w = astfit_workspace_create(t_ast_yr, psi, plx_factor, ast_obs, ast_err, n_obs, reject_outlier);
+    AstfitWorkspace* w = astfit_workspace_create(t_ast_yr, psi, plx_factor, ast_obs, ast_err, n_obs, reject_outlier, NULL);
     int max_periods = 32;
     int max_candidates = 256;
     double short_period_max = fmin(U[0], 300.0);
@@ -1715,7 +1718,7 @@ static void grid_tables_init(void) {
 
 typedef struct {
     int n;
-    double *W;              /* 12 per epoch: Q_k sin(psi)/err (k < 5), Q_k cos(psi)/err, r0 sin(psi)/err, r0 cos(psi)/err */
+    double *W;              /* 14 per epoch: Q_k sin(psi)/err (k < 6), Q_k cos(psi)/err, r0 sin(psi)/err, r0 cos(psi)/err */
     double *s2, *sc, *c2;   /* sin^2(psi)/err^2, sin(psi) cos(psi)/err^2, cos^2(psi)/err^2 */
     double rr0;             /* |r0|^2 */
 } GridWorkspace;
@@ -1726,17 +1729,17 @@ static GridWorkspace* grid_workspace_create(AstfitWorkspace* w) {
     int n = w->n, nf = w->nfix;
     GridWorkspace* g = (GridWorkspace*)malloc(sizeof(GridWorkspace));
     g->n = n;
-    g->W = (double*)calloc((long)n * 15, sizeof(double));
-    g->s2 = g->W + 12 * n; g->sc = g->s2 + n; g->c2 = g->sc + n;
+    g->W = (double*)calloc((long)n * 17, sizeof(double));
+    g->s2 = g->W + 14 * n; g->sc = g->s2 + n; g->c2 = g->sc + n;
     g->rr0 = 0.0;
     for (int j = 0; j < n; j++) {
-        double* wj = g->W + 12 * j;
+        double* wj = g->W + 14 * j;
         for (int k = 0; k < nf; k++) {
             wj[k] = w->Q[(long)k * n + j] * w->sw[j];
-            wj[5 + k] = w->Q[(long)k * n + j] * w->cw[j];
+            wj[6 + k] = w->Q[(long)k * n + j] * w->cw[j];
         }
-        wj[10] = w->r0[j] * w->sw[j];
-        wj[11] = w->r0[j] * w->cw[j];
+        wj[12] = w->r0[j] * w->sw[j];
+        wj[13] = w->r0[j] * w->cw[j];
         g->s2[j] = w->sw[j] * w->sw[j]; g->sc[j] = w->sw[j] * w->cw[j]; g->c2[j] = w->cw[j] * w->cw[j];
         g->rr0 += w->r0[j] * w->r0[j];
     }
@@ -1750,7 +1753,7 @@ static void grid_workspace_free(GridWorkspace* g) {
 /* Approximate chi2 (no outlier rejection) at (P, phi_p, grid_e[ie]); NAN if the 4x4 system is degenerate. */
 static double grid_chi2_approx(GridWorkspace* g, AstfitWorkspace* w, double P, double phi_p, int ie) {
     int n = g->n;
-    double aX[12] = {0}, aY[12] = {0}, h[9] = {0};
+    double aX[14] = {0}, aY[14] = {0}, h[9] = {0};
     const double *xt = grid_X[ie], *yt = grid_Y[ie];
     double s = 1.0 / (2 * PI * P), o = -phi_p / (2 * PI);
     for (int j = 0; j < n; j++) {
@@ -1761,8 +1764,8 @@ static double grid_chi2_approx(GridWorkspace* g, AstfitWorkspace* w, double P, d
         if (k >= GRID_NT) k = GRID_NT - 1;
         double f = x - k;
         double X = xt[k] + f * (xt[k + 1] - xt[k]), Y = yt[k] + f * (yt[k + 1] - yt[k]);
-        const double* wj = g->W + 12 * j;
-        for (int m = 0; m < 12; m++) { aX[m] += X * wj[m]; aY[m] += Y * wj[m]; }
+        const double* wj = g->W + 14 * j;
+        for (int m = 0; m < 14; m++) { aX[m] += X * wj[m]; aY[m] += Y * wj[m]; }
         double XX = X * X, XY = X * Y, YY = Y * Y;
         h[0] += XX * g->s2[j]; h[1] += XY * g->s2[j]; h[2] += YY * g->s2[j];
         h[3] += XX * g->sc[j]; h[4] += XY * g->sc[j]; h[5] += YY * g->sc[j];
@@ -1770,14 +1773,14 @@ static double grid_chi2_approx(GridWorkspace* g, AstfitWorkspace* w, double P, d
     }
     /* orbital columns: 0 = X sin(psi), 1 = Y sin(psi), 2 = X cos(psi), 3 = Y cos(psi) (whitened) */
     double S[4][4] = {{h[0], h[1], h[3], h[4]}, {h[1], h[2], h[4], h[5]}, {h[3], h[4], h[6], h[7]}, {h[4], h[5], h[7], h[8]}};
-    double G[5][4], b[4] = {aX[10], aY[10], aX[11], aY[11]};
-    for (int k = 0; k < 5; k++) { G[k][0] = aX[k]; G[k][1] = aY[k]; G[k][2] = aX[5 + k]; G[k][3] = aY[5 + k]; }
+    double G[6][4], b[4] = {aX[12], aY[12], aX[13], aY[13]};
+    for (int k = 0; k < 6; k++) { G[k][0] = aX[k]; G[k][1] = aY[k]; G[k][2] = aX[6 + k]; G[k][3] = aY[6 + k]; }
     /* chi2 = |r0|^2 - b^T (S - G^T G)^-1 b, via Cholesky */
     double Lc[4][4], z[4], drop = 0.0;
     for (int c = 0; c < 4; c++) {
         for (int d = 0; d <= c; d++) {
             double v = S[c][d];
-            for (int k = 0; k < 5; k++) v -= G[k][c] * G[k][d];
+            for (int k = 0; k < 6; k++) v -= G[k][c] * G[k][d];
             for (int m = 0; m < d; m++) v -= Lc[c][m] * Lc[d][m];
             if (d == c) {
                 if (!(v > 1e-9 * S[c][c])) return NAN;
@@ -1795,7 +1798,7 @@ static double grid_chi2_approx(GridWorkspace* g, AstfitWorkspace* w, double P, d
 /* grid_chi2_approx() at n_eval points (P[i], phi_p[i], ecc = grid_e[ie[i]]) on one source. Exposed for testing;
    NAN where the approximate system is degenerate. */
 void get_chi2_astrometry_grid_approx(int n_obs, double *t_ast_yr, double *psi, double *plx_factor, double *ast_obs, double *ast_err, int n_eval, double *P, double *phi_p, int *ie, double *chi2_out) {
-    AstfitWorkspace* w = astfit_workspace_create(t_ast_yr, psi, plx_factor, ast_obs, ast_err, n_obs, 0);
+    AstfitWorkspace* w = astfit_workspace_create(t_ast_yr, psi, plx_factor, ast_obs, ast_err, n_obs, 0, NULL);
     GridWorkspace* g = grid_workspace_create(w);
     for (int i = 0; i < n_eval; i++) chi2_out[i] = g ? grid_chi2_approx(g, w, P[i], phi_p[i], ie[i]) : NAN;
     grid_workspace_free(g);
@@ -1939,7 +1942,7 @@ static int lm_state_normal(AstfitWorkspace* w, const SchurState* s, double A[3][
     int n = w->n, nf = w->nfix;
     double e = s->e, sq = sqrt(1 - e * e), iP = 1.0 / s->P, eosq = e / sq;
     const double* be = s->beta; const double* B = s->B;
-    double Qd[3][5] = {{0}}, Bd[3][4] = {{0}}, Dr[3][4] = {{0}}, dd[6] = {0};
+    double Qd[3][6] = {{0}}, Bd[3][4] = {{0}}, Dr[3][4] = {{0}}, dd[6] = {0};
     for (int j = 0; j < n; j++) {
         double cE = s->cE[j], sE = s->sE[j], D = 1.0 / (1 - e * cE);     /* D = dE/dM; dE/de = sin E * D */
         double sw = w->sw[j], cw = w->cw[j];
@@ -2075,7 +2078,7 @@ static double hk_levenberg_marquardt(AstfitWorkspace* w, double* L, double* U, d
    out_analytic from lm_state_normal(), out_numeric from central differences of the projected residual.
    Returns 1 if the analytic values are available there. Exposed for testing. */
 int get_astfit_lm_normal_equations(int n_obs, double *t_ast_yr, double *psi, double *plx_factor, double *ast_obs, double *ast_err, double P, double phi_p, double ecc, double *out_analytic, double *out_numeric) {
-    AstfitWorkspace* w = astfit_workspace_create(t_ast_yr, psi, plx_factor, ast_obs, ast_err, n_obs, 0);
+    AstfitWorkspace* w = astfit_workspace_create(t_ast_yr, psi, plx_factor, ast_obs, ast_err, n_obs, 0, NULL);
     int n = w->n;
     double L[3] = {1e-3, 0.0, 0.0}, U[3] = {1e9, 2 * PI, 0.9999};
     double* buf = (double*)malloc(sizeof(double) * n * 12);
@@ -2117,8 +2120,8 @@ static int compare_astfit_seed(const void* a, const void* b) {
    The search itself is unchanged, so results[] is the same with or without runner_up. */
 #define ASTFIT_V2_RUNNER_UP_DLNP 0.05
 #define ASTFIT_V2_RUNNER_UP_TRIES 4
-static void astfit_v2_search(double* t_ast_yr, double* psi, double *plx_factor, double* ast_obs, double* ast_err, double* L, double* U, double* results, int n_obs, int reject_outlier, int approx_grid, int use_lm, double* runner_up) {
-    AstfitWorkspace* w = astfit_workspace_create(t_ast_yr, psi, plx_factor, ast_obs, ast_err, n_obs, reject_outlier);
+static void astfit_v2_search(double* t_ast_yr, double* psi, double *plx_factor, double* ast_obs, double* ast_err, double* L, double* U, double* results, int n_obs, int reject_outlier, int approx_grid, int use_lm, double* runner_up, const double* extra_column) {
+    AstfitWorkspace* w = astfit_workspace_create(t_ast_yr, psi, plx_factor, ast_obs, ast_err, n_obs, reject_outlier, extra_column);
     double T = fmax(w->tspan, 1.0);
     int full_phase = (U[1] - L[1] >= 2 * PI - 1e-10);
 
@@ -2296,33 +2299,42 @@ static void astfit_v2_search(double* t_ast_yr, double* psi, double *plx_factor, 
     astfit_workspace_free(w);
 }
 
+/* Project out the AL calibration along with the five astrometric columns throughout
+   the periodogram, eccentricity grid and local refinement. The ordinary entry points
+   retain their ABI. The caller handles clipping and supplies only the kept epochs. */
+void run_astfit_v2_template(double* t, double* psi, double* pf, double* y, double* err,
+                            const double* extra_column, double pmin, double pmax, double* results, int n) {
+    double L[3] = {pmin, 0., 0.}, U[3] = {pmax, 2 * PI, 0.99};
+    astfit_v2_search(t, psi, pf, y, err, L, U, results, n, 0, 1, 1, results + 4, extra_column);
+}
+
 void run_astfit_periodogram_multistart_v2(double* t_ast_yr, double* psi, double *plx_factor, double* ast_obs, double* ast_err, double* L, double* U, double* results, int n_obs, int reject_outlier) {
-    astfit_v2_search(t_ast_yr, psi, plx_factor, ast_obs, ast_err, L, U, results, n_obs, reject_outlier, 1, 1, NULL);
+    astfit_v2_search(t_ast_yr, psi, plx_factor, ast_obs, ast_err, L, U, results, n_obs, reject_outlier, 1, 1, NULL, NULL);
 }
 
 /* The same search, also returning the best solution at a different period. results has 8 elements:
    P, phi_p, e, chi2 of the best solution (identical to run_astfit_periodogram_multistart_v2), then P, phi_p, e, chi2
    of the runner-up (see astfit_v2_search). chi2_runner_up - chi2 measures how well the period is determined. */
 void run_astfit_periodogram_multistart_v2_runner_up(double* t_ast_yr, double* psi, double *plx_factor, double* ast_obs, double* ast_err, double* L, double* U, double* results, int n_obs, int reject_outlier) {
-    astfit_v2_search(t_ast_yr, psi, plx_factor, ast_obs, ast_err, L, U, results, n_obs, reject_outlier, 1, 1, results + 4);
+    astfit_v2_search(t_ast_yr, psi, plx_factor, ast_obs, ast_err, L, U, results, n_obs, reject_outlier, 1, 1, results + 4, NULL);
 }
 
 /* The same search with Nelder-Mead from every start (12 circular + 24 eccentric) instead of Levenberg-Marquardt
    from 8 + 12 (the behaviour before Levenberg-Marquardt was added); kept for testing. */
 void run_astfit_periodogram_multistart_v2_nm(double* t_ast_yr, double* psi, double *plx_factor, double* ast_obs, double* ast_err, double* L, double* U, double* results, int n_obs, int reject_outlier) {
-    astfit_v2_search(t_ast_yr, psi, plx_factor, ast_obs, ast_err, L, U, results, n_obs, reject_outlier, 1, 0, NULL);
+    astfit_v2_search(t_ast_yr, psi, plx_factor, ast_obs, ast_err, L, U, results, n_obs, reject_outlier, 1, 0, NULL, NULL);
 }
 
 /* The same search with the Levenberg-Marquardt Jacobian taken by forward differences at every step (the behaviour
    before the analytic Jacobian was added); kept for testing. */
 void run_astfit_periodogram_multistart_v2_fdjac(double* t_ast_yr, double* psi, double *plx_factor, double* ast_obs, double* ast_err, double* L, double* U, double* results, int n_obs, int reject_outlier) {
-    astfit_v2_search(t_ast_yr, psi, plx_factor, ast_obs, ast_err, L, U, results, n_obs, reject_outlier, 1, 2, NULL);
+    astfit_v2_search(t_ast_yr, psi, plx_factor, ast_obs, ast_err, L, U, results, n_obs, reject_outlier, 1, 2, NULL, NULL);
 }
 
 /* The same search with every eccentric-grid cell scored by the exact chi2 (the behaviour before the
    approximate grid scoring was added); kept for testing. */
 void run_astfit_periodogram_multistart_v2_exactgrid(double* t_ast_yr, double* psi, double *plx_factor, double* ast_obs, double* ast_err, double* L, double* U, double* results, int n_obs, int reject_outlier) {
-    astfit_v2_search(t_ast_yr, psi, plx_factor, ast_obs, ast_err, L, U, results, n_obs, reject_outlier, 0, 0, NULL);
+    astfit_v2_search(t_ast_yr, psi, plx_factor, ast_obs, ast_err, L, U, results, n_obs, reject_outlier, 0, 0, NULL, NULL);
 }
 
 /* ------------- outlier clipping with restoration around the v2 search -------------
@@ -2418,7 +2430,7 @@ static double median_abs_kept(const double* z, const int* keep, int n, double* w
        worst epoch at a time, up to 6 times.
    Flags are dropped if fewer than ASTFIT_CLIP_MIN_KEEP epochs would remain. The clipping rounds restore any
    flagged epoch that fits the orbit. */
-static void astfit_prescreen(double* t, double* psi, double* pf, double* y, double* err, int n, int* keep) {
+void astfit_prescreen(double* t, double* psi, double* pf, double* y, double* err, int n, int* keep) {
     double* A = (double*)malloc(sizeof(double) * (long)n * 10);
     double* z = (double*)malloc(sizeof(double) * n);
     double* work = (double*)malloc(sizeof(double) * n);
@@ -3298,7 +3310,7 @@ void run_astfit_parallax_prior(double* t_ast_yr, double* psi, double *plx_factor
 lnL = -chi2/2 at the best-fit linear parameters, evaluated with the same fast chi2 as the optimizers. 
 */
 void get_likelihoods_astrometry(int n_obs, int n_samp, double *t_ast_yr, double *psi, double *plx_factor, double *ast_obs, double *ast_err, double *P, double *phi_p, double *ecc, double *lnL_array){
-    AstfitWorkspace* w = astfit_workspace_create(t_ast_yr, psi, plx_factor, ast_obs, ast_err, n_obs, 0);
+    AstfitWorkspace* w = astfit_workspace_create(t_ast_yr, psi, plx_factor, ast_obs, ast_err, n_obs, 0, NULL);
     for (int i = 0; i < n_samp; i++) lnL_array[i] = -0.5 * astfit_workspace_chi2(w, P[i], phi_p[i], ecc[i]);
     astfit_workspace_free(w);
 }

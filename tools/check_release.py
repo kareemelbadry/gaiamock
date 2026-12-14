@@ -16,6 +16,7 @@ def check_bundle(content):
         root = names[0].split("/")[0]
         required = ["LICENSE", "COPYING", "THIRD_PARTY_NOTICES", "pyproject.toml", "setup.py",
                     "MANIFEST.in", "src/gaiamock/gaiamock.py", "src/gaiamock/kepler_solve_astrometry.c",
+                    "src/gaiamock/dr4/catalog.py", "src/gaiamock/dr4/template.py", "src/gaiamock/dr4/data/field-template.csv",
                     "tools/build_gsl.sh", "tools/prepare_release_sources.py", "tools/check_release.py",
                     ".github/workflows/wheels.yml", "vendor/" + GSL_ARCHIVE]
         for path in required:
@@ -28,6 +29,7 @@ def check(path):
     if path.suffix == ".whl":
         with zipfile.ZipFile(path) as archive:
             names = archive.namelist()
+            assert "gaiamock/dr4/data/field-template.csv" in names, "Missing DR4 field calibration"
             metadata_name = next(n for n in names if n.endswith(".dist-info/METADATA"))
             metadata = BytesParser().parsebytes(archive.read(metadata_name))
             prefix = metadata_name.rsplit("/", 1)[0] + "/licenses/"
@@ -43,7 +45,8 @@ def check(path):
             names = archive.getnames()
             root = names[0].split("/")[0]
             metadata = BytesParser().parsebytes(archive.extractfile(root + "/PKG-INFO").read())
-            for name in ("LICENSE", "COPYING", "THIRD_PARTY_NOTICES", "vendor/" + GSL_ARCHIVE):
+            for name in ("LICENSE", "COPYING", "THIRD_PARTY_NOTICES", "vendor/" + GSL_ARCHIVE,
+                         "src/gaiamock/dr4/data/field-template.csv"):
                 assert root + "/" + name in names, "Missing source distribution file: " + name
             source = [n for n in names if "/src/gaiamock/_sources/" in n and n.endswith("-source.tar.gz")]
             assert len(source) == 1, "Expected exactly one corresponding-source archive"
