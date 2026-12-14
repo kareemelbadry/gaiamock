@@ -8,7 +8,8 @@ orbital coefficients by weighted least squares with the epoch errors as given
 (the k-scaled errors of the orbit fit, no jitter); compare to five-parameter
 astrometry plus odd scan harmonics through 3, 5, 7 or 9. No acceleration or
 period search. BIC = chi2 + sum ln(2 pi err^2) + k ln n, and the orbital BIC
-counts all 12 fitted astrometric/orbital parameters.
+counts all 12 fitted astrometric/orbital parameters. When the field template is
+selected, both models also fit and count its amplitude.
 The design matrix uses the same compiled orbital predictor as the first fit.
 Until 2026-12-01 (version linear-scan-bic-20261114-v1) every model also had a
 fitted additive jitter, copied from the exoplanet pipeline; dropping it changes
@@ -44,7 +45,7 @@ def profile(X, y, err, estimated_nonlinear=0):
     if not np.isfinite(bic): raise ValueError('Nonfinite BIC')
     return dict(bic=bic, formal_chi2=chi2)
 
-def evaluate(t, psi, pf, y, e, theta, gaiamock, c_funcs, expected_chi2):
+def evaluate(t, psi, pf, y, e, theta, gaiamock, c_funcs, expected_chi2, template=None):
     start = time.monotonic(); cpu = time.process_time(); out = defaults()
     try:
         if not all(np.isfinite(v).all() for v in [t, psi, pf, y, e, theta]):
@@ -54,6 +55,8 @@ def evaluate(t, psi, pf, y, e, theta, gaiamock, c_funcs, expected_chi2):
             return out
         base = np.column_stack([np.sin(psi), np.cos(psi), pf,
                                 t*np.sin(psi), t*np.cos(psi)])
+        if template is not None:
+            base = np.column_stack([base, template])
         orbit_columns = []
         for index in range(8, 12):
             unit = np.zeros(12); unit[5:8] = theta[5:8]; unit[index] = 1.

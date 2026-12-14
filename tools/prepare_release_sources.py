@@ -32,7 +32,8 @@ def main():
     paths = [ROOT / name for name in (
         "LICENSE", "COPYING", "THIRD_PARTY_NOTICES", "README.md",
         "pyproject.toml", "setup.py", "MANIFEST.in", ".github/workflows/wheels.yml")]
-    for pattern in ("src/gaiamock/*.py", "src/gaiamock/*.c", "tests/*.py", "tools/*.py", "tools/*.sh"):
+    for pattern in ("src/gaiamock/*.py", "src/gaiamock/*.c", "src/gaiamock/dr4/*.py",
+                    "src/gaiamock/dr4/data/*.csv", "tests/*.py", "tools/*.py", "tools/*.sh"):
         paths.extend(ROOT.glob(pattern))
     paths.append(archive)
     output = source_dir / (source_name + ".tar.gz")

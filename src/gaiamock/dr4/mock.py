@@ -1,6 +1,7 @@
 '''
 Simulated Gaia DR4 epoch astrometry, at the level of the epoch-averaged AL positions of gaiamock.dr4.epochs (one per
-field-of-view transit), so that simulated sources can be fit exactly like real ones (gaiamock.dr4.fit_catalog_solution).
+field-of-view transit). These mock epochs have no transit IDs and no imposed field offsets. To use the template test,
+inject a signal into real reduced epochs and pass their transit IDs to gaiamock.dr4.fit_catalog_solution.
 
 * Epochs: the transits predicted by the Gaia scanning law at the source position (gaiamock's healpix_scans tables) within
   the span of the published DR4 epoch astrometry (JD 2456941.6 to 2458869.42), each kept with the probability that a
