@@ -1,4 +1,4 @@
-"""Final form of the two catalogue rules.
+"""OpenOrbit v2.4 uses rule A for membership and reports rule B as a diagnostic.
 
 For P <= P_SPLIT (1000 d):  dBIC >= a  and  dBIC + gap >= b
 For P >  P_SPLIT:           dBIC_h3 >= a
@@ -7,10 +7,9 @@ and, at any period, when the runner-up is a distinct period:  gap >= GAP_FLOOR (
   dBIC    = scan_angle_delta_bic (best of harmonic sets 3, 3-5, 3-7, 3-9, minus the orbit)
   dBIC_h3 = scan_angle_delta_bic_h3 (harmonic 3 only)
   gap     = chi2 of the best solution at a period more than 5% away (the runner-up), minus chi2 of the adopted solution
-  distinct runner-up = more than 3 sigma_P from the adopted period and, above 1000 d, at less than half the adopted period
+  distinct runner-up = at least 3 sigma_P from the adopted period and, above 1000 d, at less than half the adopted period
                        (above 1000 d a runner-up at a similar or longer period is the same open-ended minimum)
 Rule A: a, b = 10, 90.  Rule B: a, b = 30, 90.
-(Rule A had b = 70 with the jitter version of the scan test; b = 90 without jitter gives the same decisions, see jitter_test/README.md.)
 
 Period-uniqueness class (period_class): 0 unique (gap >= 10); 1 runner-up within 3 sigma_P; 2 P > 1000 d with the runner-up at a
 similar or longer period beyond 3 sigma_P (period open toward long values); 3 distinct alternative period.

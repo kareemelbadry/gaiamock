@@ -189,6 +189,7 @@ def test_flag_bits():
     assert D4.flag_bits(r) == 4
     r = dict(period_days=500., mass_function_msun=3., parallax_fitted_mas=10., sigma_parallax_mas=0.1, long_period_flag=False)
     assert D4.flag_bits(r, jack_frac=1.) == 0 and D4.flag_bits(r, jack_frac=1., ipd_frac_multi_peak=np.nan) == 2
+    assert D4.flag_bits(r, jack_frac=1., ipd_frac_multi_peak=-1) == 2  # missing integer in a catalog table
 
 
 def test_parallax_bias_fill():
@@ -211,6 +212,9 @@ def test_covariance_and_campbell():
                                     inc=1.0, Omega=0.4, omega=2.2, epochs=(t, psi, pf), rng=3)
     r = D4.fit_catalog_solution(d['t_ast_yr'], d['psi'], d['plx_factor'], d['ast_obs'], d['ast_err'], 15., 1.0, -0.03, source_id=1)
     sig = np.sqrt(np.diag(r['covariance']))
+    for i in (0, 1, 3, 4):
+        assert r['sigma_theta_' + D4.THETA_NAMES[i]] == sig[i]
+    assert r['p_min_days'] == 1.
     pub = [r[c] for c in ('sigma_parallax_mas', 'sigma_period_days', 'sigma_eccentricity', 'sigma_phi_peri_rad', 'sigma_A_mas', 'sigma_B_mas',
                           'sigma_F_mas', 'sigma_G_mas')]
     np.testing.assert_allclose(sig[[2, 5, 6, 7, 8, 9, 10, 11]], pub, rtol=1e-10)

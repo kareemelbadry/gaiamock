@@ -1,6 +1,6 @@
 '''
 Gaia DR4 epoch astrometry: from the CCD-level archive product (DataLink retrieval type EPOCH_ASTROMETRY) to one along-scan
-(AL) position per field-of-view transit, as used for the orbit catalog (recipe epoch-cuts-20261117-0x50).
+(AL) position per field-of-view transit, as used for OpenOrbit v2.4 (recipe epoch-cuts-20261117-0x50).
 
 For each transit:
   1. reject the transit if it is flagged blended or multipeak (or if either flag is missing);
@@ -16,9 +16,9 @@ For each transit:
      angle (circular mean) and the barycentric observation time; the AL parallax factor is the transit's.
 Perspective acceleration: the epoch astrometry gives positions relative to a fixed reference point, so the motion of nearby
 stars with large radial velocities curves away from the linear model of the fit. perspective_correction() gives the part
-that depends on the radial velocity; the catalog (v2.2) subtracts it where it matters (see catalog.fit_catalog_solution).
+that depends on the radial velocity; OpenOrbit subtracts it where it matters (see catalog.fit_catalog_solution).
 
-Transits are then de-duplicated on transit_id and sorted by time. Times are in years from J2017.5 (JD 2457936.875, TCB),
+Duplicate transit IDs are skipped before reduction. Accepted transits are sorted by time. Times are in years from J2017.5 (JD 2457936.875, TCB),
 the reference epoch of DR4. The formal errors returned here must be multiplied by k(G, BP-RP) (gaiamock.dr4.uncertainties)
 before fitting; gaiamock.dr4.fit_catalog_solution does this.
 '''

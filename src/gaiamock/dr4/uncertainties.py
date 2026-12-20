@@ -5,10 +5,10 @@ gaiamock.dr4.epochs (one position per field-of-view transit).
 * epoch_error_scale(G, bp_rp): the factor k by which the formal epoch uncertainties must be multiplied. It was measured
   from the DR4 epoch astrometry itself: k = sqrt(41st percentile of the reduced chi2 of five-parameter fits) in 0.1 x 0.1
   mag cells of G and BP-RP, using up to 100 random sources per cell (cells with >= 20), interpolated between cells.
-* k_adaptive(G, bp_rp): the adaptive k map of catalog v2.1, the value of the 0.1 x 0.1 mag cell, where sparse cells are
+* k_adaptive(G, bp_rp): the adaptive k map introduced in v2.1, the value of the 0.1 x 0.1 mag cell, where sparse cells are
   merged into larger blocks (up to 1.6 mag) so that they have a value too. At G < 6 it is calibrated on epochs reduced with
   the gate-4 rule (gaiamock.dr4.epochs.gate4_flags), which the catalog uses for these stars.
-* k_for_fit(G, bp_rp): k and its origin code exactly as used for the catalog fits (v2.1): the adaptive map at G < 6;
+* k_for_fit(G, bp_rp): OpenOrbit k and its origin code: the adaptive map at G < 6;
   epoch_error_scale at G >= 6, with the G-only row of the table for sources without BP-RP; the adaptive map where that has no
   value; and k = 1 where neither has one.
 * formal_epoch_error(G, bp_rp): the median formal epoch uncertainty of DR4 sources in the same cells, for simulations.
@@ -153,7 +153,7 @@ def _k_adaptive_map():
 
 def k_adaptive(phot_g_mean_mag, bp_rp):
     '''
-    k of the adaptive map (catalog v2.1) at this G and BP-RP: the value of the 0.1 x 0.1 mag cell (no interpolation), where
+    k of the OpenOrbit adaptive map at this G and BP-RP: the value of the 0.1 x 0.1 mag cell (no interpolation), where
     sparse cells take the value of a larger block. NaN without BP-RP and outside the map (G 3.0-21.0, BP-RP -1.0-8.0).
     At G < 6 the map is calibrated on epochs reduced with the gate-4 rule.
     '''
@@ -171,13 +171,12 @@ def k_adaptive(phot_g_mean_mag, bp_rp):
 
 def k_for_fit(phot_g_mean_mag, bp_rp):
     '''
-    (k, k_origin) exactly as used for the catalog fits (v2.1), with the origin codes of the catalog column k_origin (ORIGIN_*
-    in this module):
+    Return the full-precision OpenOrbit scale and the origin code (k, k_origin).
       G < 6 (GATE4_G_MAX; epochs reduced with the gate-4 rule): the adaptive map, k_origin 10;
       otherwise k(G, BP-RP) from the table (epoch_error_scale; the G-only row without BP-RP), k_origin 8 or 9;
       at G >= 6 where the table has no value: the adaptive map, k_origin 11;
-      k = 1 where none of these has a value (k_origin 3, 4, 5). The catalog has no orbits with k = 1 at G < 21.
-    Catalog v2 (before the bright stars and the adaptive map) used only the table and k = 1, with the same codes 3-9.
+      k = 1 where none of these has a value (k_origin 3, 4, 5).
+    fit_catalog_solution handles the float32 scale used in the subsequent survey refits.
     '''
     g, c = float(phot_g_mean_mag), float(bp_rp)
     if np.isfinite(g) and g < GATE4_G_MAX:

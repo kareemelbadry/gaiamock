@@ -1,7 +1,4 @@
-"""Scan-angle test of the DR4 orbit catalog (Section 3.2 of the catalog paper): is the signal better described by a
-function of scan angle alone than by the orbit?
-
-Cheap scan-harmonic BIC screen.
+"""Compare the OpenOrbit v2.4 orbit with models of scan angle alone.
 
 Reuse the fitted orbital period, eccentricity and phase. Fit the nine linear
 orbital coefficients by weighted least squares with the epoch errors as given
@@ -11,9 +8,8 @@ period search. BIC = chi2 + sum ln(2 pi err^2) + k ln n, and the orbital BIC
 counts all 12 fitted astrometric/orbital parameters. When the field template is
 selected, both models also fit and count its amplitude.
 The design matrix uses the same compiled orbital predictor as the first fit.
-Until 2026-12-01 (version linear-scan-bic-20261114-v1) every model also had a
-fitted additive jitter, copied from the exoplanet pipeline; dropping it changes
-no rejection, see solution_filtering/jitter_test/README.md.
+The catalog uses the harmonic-3 comparison alone above 1000 days.
+See rules.py for the membership thresholds.
 """
 import time
 import numpy as np
