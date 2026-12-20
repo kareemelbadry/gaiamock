@@ -1,5 +1,5 @@
 '''
-gaiamock.dr4: Gaia DR4 epoch astrometry as used for the DR4 astrometric orbit catalog (El-Badry et al., in prep.).
+gaiamock.dr4: Gaia DR4 epoch astrometry and the OpenOrbit v2.4 fitting pipeline (El-Badry et al. 2026).
 
 Reduce and fit real data
     epochs.download_epoch_astrometry(source_id)     CCD-level epoch astrometry from the ESA archive (needs astroquery)
@@ -13,7 +13,7 @@ Reduce and fit real data
 
 Uncertainties
     epoch_error_scale(G, bp_rp)                     k(G, BP-RP): rescaling of the formal epoch uncertainties
-    k_adaptive(G, bp_rp), k_for_fit(G, bp_rp)       the adaptive k map, and k as used for the catalog fits (v2.1)
+    k_adaptive(G, bp_rp), k_for_fit(G, bp_rp)       the adaptive k map and the OpenOrbit scale lookup
     formal_epoch_error(G, bp_rp), epoch_error(G, bp_rp)   typical formal and actual epoch uncertainties [mas]
 
 Simulate DR4 epoch astrometry
