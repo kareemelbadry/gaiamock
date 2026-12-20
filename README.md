@@ -1,12 +1,14 @@
 # gaiamock
 
-gaiamock simulates Gaia epoch astrometry and fits binary orbits. To reproduce [OpenOrbit v2.4](#openorbit-v24), use the GitHub installation below.
+gaiamock simulates Gaia epoch astrometry and fits binary orbits. Version 1.1.0 adds Gaia DR4 epoch astrometry and the [OpenOrbit v2.4](#openorbit-v24) orbit fits.
 
-For the packaged release on PyPI, run
+Install or upgrade from PyPI with
 
+```sh
+python -m pip install --upgrade gaiamock
 ```
-pip install gaiamock
-```
+
+For Gaia archive downloads, use `python -m pip install --upgrade "gaiamock[dr4]"` instead.
 
 Binary wheels include GSL and are available for Linux (Intel/AMD and ARM64) and macOS 15 or later (Intel and Apple Silicon). Simulations need the scanning-law data in step (3). Fitting real DR4 data does not. If pip needs to build from source, or you want to install the development version, follow steps (1) and (2).
 
@@ -55,7 +57,7 @@ If you already downloaded the data for an older version of gaiamock, you don't n
 - if you installed from your existing clone with `pip install -e .`, the healpix_scans/ directory (and healpix_16_med_ruwe.npz) at the top of the clone, where older versions of these instructions put them, is still found automatically.
 - otherwise, set `GAIAMOCK_DATA_DIR=/path/to/old/gaiamock` (the directory containing healpix_scans/), or move healpix_scans/ into ~/.gaiamock.
 
-(4) You are ready to go! Some basic functionality is demonstrated in the [demo notebook](docs/demo.ipynb). The [orbit-fitting tutorial](docs/orbit_fitting_tutorial.ipynb) walks through fitting mock epoch astrometry and comparing optimizers. Orbit fitting defaults to `periodogram_multistart_v2`; pass `optimizer="periodogram_multistart"` to use the previous search. To fit real Gaia DR4 epoch astrometry, or to simulate it, see [the DR4 section](#openorbit-v24), the [DR4 example notebook](docs/dr4_catalog_example.ipynb) and the [DR4 simulation demo](docs/dr4_simulation_demo.ipynb). You can check that everything works with `pip install -e ".[test]"` and then `pytest`.
+(4) You are ready to go! Some basic functionality is demonstrated in the [demo notebook](https://github.com/kareemelbadry/gaiamock/blob/main/docs/demo.ipynb). The [orbit-fitting tutorial](https://github.com/kareemelbadry/gaiamock/blob/main/docs/orbit_fitting_tutorial.ipynb) walks through fitting mock epoch astrometry and comparing optimizers. Orbit fitting defaults to `periodogram_multistart_v2`; pass `optimizer="periodogram_multistart"` to use the previous search. To fit real Gaia DR4 epoch astrometry, or to simulate it, see [the DR4 section](#openorbit-v24), the [DR4 example notebook](https://github.com/kareemelbadry/gaiamock/blob/main/docs/dr4_catalog_example.ipynb) and the [DR4 simulation demo](https://github.com/kareemelbadry/gaiamock/blob/main/docs/dr4_simulation_demo.ipynb). You can check that everything works with `pip install -e ".[test]"` and then `pytest`.
 
 This code is regularly updated and includes functionality beyond what is shown in the demo. If you have questions, or if you spot a bug, please contact me at kelbadry@caltech.edu. 
 
@@ -63,14 +65,14 @@ The release distribution is licensed under GPL-3.0-or-later because it links to 
 
 ## OpenOrbit v2.4
 
-The `gaiamock.dr4` module implements the per-source reduction, orbit search, cuts and flags used for the **OpenOrbit** catalog of Gaia DR4 astrometric binaries (El-Badry et al. 2026). The release contains 4,141,690 solutions, including 3,670,350 with `flag_bits == 0`. The [catalog notebook](docs/dr4_catalog_example.ipynb) compares five refits with `OpenOrbit_v2.4.fits`. The [simulation notebook](docs/dr4_simulation_demo.ipynb) demonstrates the cuts and flags on mock data.
+The `gaiamock.dr4` module implements the per-source reduction, orbit search, cuts and flags used for the **OpenOrbit** catalog of Gaia DR4 astrometric binaries (El-Badry et al. 2026). The release contains 4,141,690 solutions, including 3,670,350 with `flag_bits == 0`. The [catalog notebook](https://github.com/kareemelbadry/gaiamock/blob/main/docs/dr4_catalog_example.ipynb) compares five refits with `OpenOrbit_v2.4.fits`. The [simulation notebook](https://github.com/kareemelbadry/gaiamock/blob/main/docs/dr4_simulation_demo.ipynb) demonstrates the cuts and flags on mock data.
 
 ### Fit a Gaia DR4 source
 
-Install GSL as in step (1), then install the GitHub version with the archive dependency. From a local checkout use `python -m pip install -e ".[dr4]"`, or install directly from GitHub in a fresh environment.
+To run the examples with the OpenOrbit v2.4 fitting code and the Gaia archive client, install the matching release from PyPI.
 
 ```sh
-python -m pip install "gaiamock[dr4] @ git+https://github.com/kareemelbadry/gaiamock.git@main"
+python -m pip install "gaiamock[dr4]==1.1.0"
 ```
 
 ```python
@@ -94,13 +96,13 @@ result = dr4.fit_catalog_solution(
 )
 ```
 
-Supply **formal** epoch errors in mas, times in years from J2017.5 (TCB), scan angles in radians and integer transit IDs aligned with the time-sorted observations. Pass the original `tentative_parallax_bias`, using `NaN` if missing. The search and long-period sampler use zero for a missing bias. The reported corrected parallax and mass function use the [fallback table](src/gaiamock/dr4/data/parallax_bias_fill.csv).
+Supply **formal** epoch errors in mas, times in years from J2017.5 (TCB), scan angles in radians and integer transit IDs aligned with the time-sorted observations. Pass the original `tentative_parallax_bias`, using `NaN` if missing. The search and long-period sampler use zero for a missing bias. The reported corrected parallax and mass function use the [fallback table](https://github.com/kareemelbadry/gaiamock/blob/main/src/gaiamock/dr4/data/parallax_bias_fill.csv).
 
 ### From transits to an orbit
 
-1. **Reduction and calibration.** `reduce_epoch_astrometry` rejects blended and multipeak transits, applies the AGIS, CCD flag and 5σ filters, and averages at least three surviving AF measurements with inverse-variance weights. At G < 6 use `gate4=True`. The fitter multiplies the formal errors by `k` from `k_for_fit(G, bp_rp)`. It uses the [adaptive map](src/gaiamock/dr4/data/k_adaptive.csv) for gate 4 and as a fallback for sparse cells in the [standard grid](src/gaiamock/dr4/data/k_grid.csv). It subtracts perspective acceleration when the correction leaves Δχ² > 1 after a five-parameter fit.
-2. **Model choice and triage.** Require at least 13 transits in at least 12 visibility periods (gaps > 4 d). With at least 20 transits, the fitter uses their IDs and the [field calibration](src/gaiamock/dr4/data/field-template.csv) to measure a signed within-group contrast, `template_z`. Groups split at gaps > 0.3 d. The template uses BP−RP clipped to [−0.7, 4.5], or 1.9 for missing color. At |Z| ≥ 4, all models fit the full template with a free signed amplitude. Omitting IDs disables this test. The selected five- or six-parameter fit must have `triage_chi2_dof > 1.30`.
-3. **Search and cuts.** The ordinary five-parameter parallax sets the lower period limit to 1 d if the bias-subtracted parallax exceeds 2 mas and the fitted parallax significance exceeds 5. Otherwise the limit is 10 d. The upper limit is 10,000 d. The search clips up to three epochs. The basic cuts require valid uncertainties, a solution away from the search boundaries, semimajor axis and fitted parallax each above 5σ, and reduced orbital χ² < 2. The denominator is `n_epochs - 12 - int(template_used)` after clipping. Membership also requires [rule A](src/gaiamock/dr4/rules.py) for scan-angle and competing-period tests, finite G, and `G + 5 log10(parallax_fitted_mas / 100) < 22` before bias correction.
+1. **Reduction and calibration.** `reduce_epoch_astrometry` rejects blended and multipeak transits, applies the AGIS, CCD flag and 5σ filters, and averages at least three surviving AF measurements with inverse-variance weights. At G < 6 use `gate4=True`. The fitter multiplies the formal errors by `k` from `k_for_fit(G, bp_rp)`. It uses the [adaptive map](https://github.com/kareemelbadry/gaiamock/blob/main/src/gaiamock/dr4/data/k_adaptive.csv) for gate 4 and as a fallback for sparse cells in the [standard grid](https://github.com/kareemelbadry/gaiamock/blob/main/src/gaiamock/dr4/data/k_grid.csv). It subtracts perspective acceleration when the correction leaves Δχ² > 1 after a five-parameter fit.
+2. **Model choice and triage.** Require at least 13 transits in at least 12 visibility periods (gaps > 4 d). With at least 20 transits, the fitter uses their IDs and the [field calibration](https://github.com/kareemelbadry/gaiamock/blob/main/src/gaiamock/dr4/data/field-template.csv) to measure a signed within-group contrast, `template_z`. Groups split at gaps > 0.3 d. The template uses BP−RP clipped to [−0.7, 4.5], or 1.9 for missing color. At |Z| ≥ 4, all models fit the full template with a free signed amplitude. Omitting IDs disables this test. The selected five- or six-parameter fit must have `triage_chi2_dof > 1.30`.
+3. **Search and cuts.** The ordinary five-parameter parallax sets the lower period limit to 1 d if the bias-subtracted parallax exceeds 2 mas and the fitted parallax significance exceeds 5. Otherwise the limit is 10 d. The upper limit is 10,000 d. The search clips up to three epochs. The basic cuts require valid uncertainties, a solution away from the search boundaries, semimajor axis and fitted parallax each above 5σ, and reduced orbital χ² < 2. The denominator is `n_epochs - 12 - int(template_used)` after clipping. Membership also requires [rule A](https://github.com/kareemelbadry/gaiamock/blob/main/src/gaiamock/dr4/rules.py) for scan-angle and competing-period tests, finite G, and `G + 5 log10(parallax_fitted_mas / 100) < 22` before bias correction.
 4. **Diagnostics.** For periods above 1,000 d, use the `lp_*` posterior summaries alongside the best fit. The source ID seeds the sampler. For corrected mass functions above one solar mass, `run_jackknife="auto"` omits each visibility period in turn and repeats model selection. The refits use a reduced χ² ceiling of 1.5 for the original sample and 2 for the extension. Use `run_jackknife=True` to reproduce diagnostics for the 46 rows with a final mass function ≤ 1 solar mass that retained a jackknife from an earlier selection.
 
 ### Reading an OpenOrbit fit
@@ -112,7 +114,7 @@ Supply **formal** epoch errors in mas, times in years from J2017.5 (TCB), scan a
 | 1 | Mass function > 1 solar mass and jackknife recovery below 70% or unavailable |
 | 2 | Mass function > 1 solar mass and `ipd_frac_multi_peak` ≥ 5% or missing in Gaia |
 | 4 | Period > 1,000 d and sampled semimajor-axis significance below 3 or unavailable |
-| 8 | Period inside a [scanning-law window](src/gaiamock/dr4/catalog.py) |
+| 8 | Period inside a [scanning-law window](https://github.com/kareemelbadry/gaiamock/blob/main/src/gaiamock/dr4/catalog.py) |
 | 16 | Fitted parallax significance ≤ `max(5, 500 * P**(-2/3))`, with P in days |
 | 32 | Reduced orbital χ² ≥ 1.5 and < 2 |
 
