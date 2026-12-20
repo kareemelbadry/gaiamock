@@ -120,7 +120,7 @@ Use `flag_bits == 0` for the unflagged sample and `(flag_bits & 32) == 0` to rec
 
 `parameters` and `covariance` follow `dr4.THETA_NAMES`. The 12 × 12 covariance marginalizes over the template amplitude when fitted. `corr_vec` packs the 66 correlations by columns of the upper triangle, in FITS order. `template_alpha`, `sigma_template_alpha` and `template_corr_vec` describe the extra parameter. The fit also returns the Campbell elements and `covariance_campbell`.
 
-**Numerical reproducibility.** The production build used x86-64 Linux and `GAIAMOCK_CFLAGS="-O3 -march=x86-64-v3"`. Results can vary with the compiler, platform and numerical libraries, especially for poorly constrained periods and uncertainties. The original fits used full-precision error scales. The standard-sector template screen, template refits and high-χ² extension reused stored float32 scales. Leave `k` unset to follow these conventions. Some FITS columns are rounded, so use the published flags for exact membership.
+**Numerical reproducibility.** The production build used x86-64 Linux and `GAIAMOCK_CFLAGS="-O3 -march=x86-64-v3"`. Results can vary with the compiler, platform and numerical libraries. Even when the best period agrees, the runner-up period, uncertainties and long-period posterior summaries can differ. The original fits used full-precision error scales. The standard-sector template screen, template refits and high-χ² extension reused stored float32 scales. The extension rechecks candidates near the stored significance and χ² thresholds, then applies the exact cuts to each refit. Leave `k` unset to follow these conventions. Some FITS columns are rounded, so use the published flags for exact membership.
 
 ### Simulations
 

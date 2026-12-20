@@ -347,9 +347,16 @@ def fit_orbit(t, psi, pf, y, e, k, parallax_bias_mas, pmin, template=None):
         return out, None
 
 
-def _significant_orbit(r):
+def _significant_orbit(r, threshold=5.):
     return (r['status'] == 'orbital' and r['uncertainty_valid'] and not r['search_boundary']
-            and r['a0_mas'] / r['sigma_a0_mas'] > 5 and r['parallax_fitted_mas'] / r['sigma_parallax_mas'] > 5)
+            and r['a0_mas'] / r['sigma_a0_mas'] > threshold and r['parallax_fitted_mas'] / r['sigma_parallax_mas'] > threshold)
+
+
+def _extension_candidate(r):
+    # The v2.4 batch screened rounded sector results with small margins. Only
+    # the subsequent refit is tested against the exact significance and chi2 cuts.
+    return (_significant_orbit(r, threshold=4.9999)
+            and 1.49999 <= r['reduced_chi2_orbit'] < 2.00001)
 
 
 def fit_and_cut(t, psi, pf, y, e, k, parallax_bias_mas, source_id=0, *, template=None, chi2_max=CHI2_MAX, sample_long_period=True):
@@ -559,12 +566,13 @@ def fit_catalog_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, phot_g_mea
     # extension need a second search. Defer scan tests and sampling until then.
     limit = CHI2_FLAG if k != refit_k else CHI2_MAX
     x = fit_and_cut(*arr, k, fit_bias, source_id, template=selected, chi2_max=limit)
-    if (k != refit_k and _significant_orbit(x)
-            and CHI2_FLAG <= x['reduced_chi2_orbit'] < CHI2_MAX * (refit_k / k)**2):
-        k = refit_k
-        c5 = triage(*arr[:4], arr[4]*k)[2]
-        r.update(k=k, chi2_5_dof=c5, triage_chi2_dof=c5, triage_pass=bool(c5 > CHI2NU5_MIN))
-        x = fit_and_cut(*arr, k, fit_bias, source_id)
+    if k != refit_k and not x['rule_A'] and (p_corr or _extension_candidate(x)):
+        # The extension cannot replace an earlier solution or add a new one below 1.5.
+        refit = fit_and_cut(*arr, refit_k, fit_bias, source_id)
+        if refit.get('reduced_chi2_orbit', np.nan) >= CHI2_FLAG:
+            x = refit
+            c5 = triage(*arr[:4], arr[4]*refit_k)[2]
+            r.update(k=refit_k, chi2_5_dof=c5, triage_chi2_dof=c5, triage_pass=bool(c5 > CHI2NU5_MIN))
     r.update(x)
     with np.errstate(invalid='ignore', divide='ignore'):
         r['M_G_fit'] = float(phot_g_mean_mag) + 5 * np.log10(r['parallax_fitted_mas'] / 100.) if r['status'].startswith('orbital') else np.nan

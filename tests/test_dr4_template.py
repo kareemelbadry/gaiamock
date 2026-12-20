@@ -188,6 +188,40 @@ def test_openorbit_refits(alpha, noise, bits, monkeypatch):
     np.testing.assert_allclose(rho * np.outer(sig, sig), r['covariance'], atol=1.e-12)
 
 
+def test_extension_screen():
+    r = dict(status='orbital', uncertainty_valid=True, search_boundary=False,
+             a0_mas=4.99995, sigma_a0_mas=1., parallax_fitted_mas=6., sigma_parallax_mas=1.)
+    for chi2 in (1.49999, 1.5, 2., 2.000005):
+        assert catalog._extension_candidate(dict(r, reduced_chi2_orbit=chi2))
+    for chi2 in (1.49998, 2.00001):
+        assert not catalog._extension_candidate(dict(r, reduced_chi2_orbit=chi2))
+    assert not catalog._significant_orbit(r)
+    assert not catalog._extension_candidate(dict(r, reduced_chi2_orbit=1.6, a0_mas=4.9999))
+
+
+@pytest.mark.parametrize('chi2, accepted', [(1.499999, False), (1.5, True), (2., False)])
+def test_extension_refit_limits(monkeypatch, chi2, accepted):
+    arr, tid, _ = _epochs(alpha=0., noise=1.25)
+    k, _ = dr4.k_for_fit(12., 2.9)
+    formal = (*arr[:4], arr[4] / k)
+    original = catalog.fit_orbit
+    scales = []
+
+    def near_limit(*args, **kwargs):
+        result, keep = original(*args, **kwargs)
+        scales.append(args[5])
+        # First search just beyond the upper limit, then a refit at the test value.
+        result['reduced_chi2_orbit'] = 2.000005 if len(scales) == 1 else chi2
+        return result, keep
+
+    monkeypatch.setattr(catalog, 'fit_orbit', near_limit)
+    r = dr4.fit_catalog_solution(*formal, 12., 2.9, 0., transit_id=tid, run_jackknife=False)
+    assert scales == [k, float(np.float32(k))]
+    assert r['in_catalog'] == accepted
+    if accepted:
+        assert r['flag_bits'] == 32
+
+
 def test_thresholds(monkeypatch):
     arr, tid, T = _epochs()
     # 20 epochs in 12 visibility periods.
