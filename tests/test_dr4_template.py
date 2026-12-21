@@ -233,3 +233,26 @@ def test_thresholds(monkeypatch):
     assert catalog._select(*(a[1:] for a in data), T[idx[1:]])[4] is None
     monkeypatch.setattr(catalog.al, 'template_score', lambda *args: 3.9999)
     assert catalog._select(*data, T[idx])[4] is None
+
+
+def test_clip_fallback_does_not_reenter(monkeypatch):
+    arr, tid, T = _epochs()
+    t, psi, pf, y, err = arr
+    # Four outliers converge with > 3 clipped before step 4: fallback must keep all transits.
+    y4 = y.copy()
+    y4[4] += 3.0; y4[24] -= 3.0; y4[50] += 0.16; y4[74] -= 0.16
+    seen = []
+    orig = catalog.al._search
+
+    def spy(*args):
+        seen.append(len(args[1]))
+        return orig(*args)
+
+    monkeypatch.setattr(catalog.al, '_search', spy)
+    _, _, _, keep4, _, _ = catalog.al._fit_joint(catalog.c_funcs(), t, psi, pf, y4, err, T, 1.0)
+    assert keep4.all() and seen[-1] == len(t) and seen.count(len(t)) == 1
+    # Control: <= 3 outliers are still clipped normally.
+    y2 = y.copy()
+    y2[4] += 3.0; y2[24] -= 3.0
+    _, _, _, keep2, _, _ = catalog.al._fit_joint(catalog.c_funcs(), t, psi, pf, y2, err, T, 1.0)
+    assert (~keep2).sum() == 2 and not keep2[4] and not keep2[24]
