@@ -1071,9 +1071,68 @@ def plot_residuals_7par(t_ast_yr, psi, plx_factor, ast_obs, ast_err, theta_array
     ax[1].set_ylabel('residual (7 par)', fontsize=20)
 
     
-def get_uncertainties_at_best_fit_binary_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, p0, c_funcs, binned=True, reject_outlier=False, parallax_priors = (None, -1), eccentricity_priors = (None, -1), nss_statistics='ccd', return_covariance=False):
+def _orbit_derivatives(t, s, c, se, ce, period, ecc, A, B, F, G):
+    """Derivatives of the along-scan orbit with respect to period, eccentricity and phase.
+
+    s, c are the sine and cosine of the scan angle, se, ce those of the eccentric anomaly.
+    Differentiate E - e sin(E) = 2 pi t / P - phi at fixed Thiele-Innes coefficients.
+    """
+    u, v = A*c + B*s, F*c + G*s
+    b = np.sqrt(1 - ecc**2)
+    dM = (-u*se + v*b*ce) / (1 - ecc*ce)
+    de = dM*se - u - v*ecc*se/b
+    return -2*np.pi*365.25*t/period**2*dM, de, -dM
+
+
+def _astrometric_jacobian(t, psi, pf, err, theta, c_funcs):
+    """Weighted 12-parameter Jacobian in the order of get_astrometric_residuals_12par."""
+    period, ecc, phase, A, B, F, G = theta[5:]
+    t, psi = np.asarray(t, float), np.asarray(psi, float)
+    s, c = np.sin(psi), np.cos(psi)
+    E = solve_kepler_eqn_on_array(2*np.pi*365.25*t/period - phase, ecc, c_funcs)
+    se, ce = np.sin(E), np.cos(E)
+    X, Y = ce - ecc, np.sqrt(1 - ecc**2)*se
+    dP, de, dphi = _orbit_derivatives(t, s, c, se, ce, period, ecc, A, B, F, G)
+    J = np.column_stack((s, c, pf, t*s, t*c, dP, de, dphi, X*c, X*s, Y*c, Y*s))
+    return J / np.asarray(err, float)[:, None]
+
+
+def _orbit_covariance(J, parallax_precision, ecc_precision, legacy):
+    """Uninflated covariance. A singular orbit must fail the cuts, not get zero errors."""
+    if legacy:
+        normal = J.T @ J
+        normal[2, 2] += parallax_precision
+        normal[6, 6] += ecc_precision
+        return np.linalg.inv(normal)
+
+    # Positive prior curvatures are equivalent to extra weighted observations.
+    if parallax_precision or ecc_precision:
+        prior = np.zeros((2, J.shape[1]))
+        prior[0, 2] = np.sqrt(parallax_precision)
+        prior[1, 6] = np.sqrt(ecc_precision)
+        J = np.vstack((J, prior))
+
+    # Avoid squaring the condition number of a partial orbit. Column scaling
+    # keeps the numerical rank test independent of period and position units.
+    scale = np.linalg.norm(J, axis=0)
+    if np.any(scale == 0) or J.shape[0] < J.shape[1]:
+        raise np.linalg.LinAlgError('Singular orbit')
+    _, singular, vt = np.linalg.svd(J / scale, full_matrices=False)
+    if singular[-1] <= np.finfo(float).eps * max(J.shape) * singular[0]:
+        raise np.linalg.LinAlgError('Rank-deficient orbit')
+    factor = (vt.T / singular) / scale[:, None]
+    return factor @ factor.T
+
+
+def get_uncertainties_at_best_fit_binary_solution(
+        t_ast_yr, psi, plx_factor, ast_obs, ast_err, p0, c_funcs, binned=True, reject_outlier=False,
+        parallax_priors=(None, -1), eccentricity_priors=(None, -1), nss_statistics='ccd', return_covariance=False,
+        *, legacy_jacobian=False):
     '''
-    This function calculates the Hessian matrix, approximated from the Jacobian, at a coordinate in 12-dimensional parameter space p0. 
+    Calculate Gauss-Newton uncertainties at the 12-parameter solution p0.
+    The default uses analytic derivatives and a column-scaled SVD. Set legacy_jacobian=True
+    to reproduce the fixed-step differences used for ordinary fits in OpenOrbit v2.4.
+    Those differences can underestimate the uncertainties on long-period orbits.
     p0 = (ra_offset, dec_offset, parallax, pmra, pmdec, period, ecc, phi_p, A, B, F, G)
     t_ast_yr, psi, plx_factor, ast_obs, and ast_err are the epoch astrometry 
     c_funcs is from read_in_C_functions()
@@ -1094,42 +1153,38 @@ def get_uncertainties_at_best_fit_binary_solution(t_ast_yr, psi, plx_factor, ast
 
     '''
     
-    def resid_func(theta):
-        '''Return normalized 12-parameter residuals at theta for the finite-difference Jacobian.'''
-        return get_astrometric_residuals_12par(t_ast_yr, psi, plx_factor, ast_obs, ast_err, theta_array = np.array(theta), c_funcs = c_funcs, reject_outlier=reject_outlier)
-            
-    def jacobian(params, epsilon=1e-8):
-        '''
-        Calculate the central finite-difference Jacobian of the normalized residuals.
+    def residuals(theta, reject):
+        return get_astrometric_residuals_12par(t_ast_yr, psi, plx_factor, ast_obs, ast_err,
+                                               np.asarray(theta, float), c_funcs, reject_outlier=reject)
 
-        epsilon is the step size applied independently to each parameter.
-        '''
-        J = np.zeros((len(t_ast_yr), len(params)))
-        for i in range(len(params)):
-            params_up = params.copy()
-            params_down = params.copy()
-            params_up[i] += epsilon
-            params_down[i] -= epsilon
-            J[:, i] = (resid_func(params_up) - resid_func(params_down)) / (2 * epsilon)
-        return J
-        
-    J = jacobian(p0)    
-    JTJ = J.T @ J
-    
-    # --- Gaussian prior on parallax ---
+    if legacy_jacobian:
+        epsilon = 1e-8
+        J = np.empty((len(t_ast_yr), len(p0)))
+        for i in range(len(p0)):
+            up, down = p0.copy(), p0.copy()
+            up[i] += epsilon
+            down[i] -= epsilon
+            J[:, i] = (residuals(up, reject_outlier) - residuals(down, reject_outlier)) / (2 * epsilon)
+        resid = residuals(p0, reject_outlier)
+    else:
+        J = _astrometric_jacobian(t_ast_yr, psi, plx_factor, ast_err, np.asarray(p0, float), c_funcs)
+        resid = residuals(p0, False)
+        if reject_outlier:
+            # Differentiate the same retained data used for the goodness of fit.
+            worst = np.argmax(np.abs(resid))
+            J[worst] = 0.
+            resid[worst] = 0.
+
     pi0, sig_pi = parallax_priors
-    if (pi0 is not None) and (sig_pi > 0):
-        JTJ[2, 2] += 1.0 / (sig_pi ** 2) # 2 is the parallax 
-    
-    # --- beta prior on the eccentricity --- 
+    parallax_precision = 1.0 / sig_pi**2 if pi0 is not None and sig_pi > 0 else 0.
     ecc_a, ecc_b = eccentricity_priors
-    if (ecc_a is not None) and (ecc_a >= 1) and (ecc_b > 1):
+    ecc_precision = 0.
+    if ecc_a is not None and ecc_a >= 1 and ecc_b > 1:
         ecc = np.clip(p0[6], 1e-6, 1.0 - 1e-6)
-        H_e = (ecc_a - 1.0) / (ecc**2) + (ecc_b - 1.0) / ((1.0 - ecc)**2)
-        JTJ[6, 6] += H_e
+        ecc_precision = (ecc_a - 1.0) / ecc**2 + (ecc_b - 1.0) / (1 - ecc)**2
 
     try:
-        cov_x = np.linalg.inv(JTJ)
+        cov_x = _orbit_covariance(J, parallax_precision, ecc_precision, legacy_jacobian)
     except np.linalg.LinAlgError:
         uncertainties = np.ones(len(p0))*1000
         a0, sigma_a0, inc_deg = 0.01, 100, 0
@@ -1144,7 +1199,7 @@ def get_uncertainties_at_best_fit_binary_solution(t_ast_yr, psi, plx_factor, ast
             nu, Nobs, nu_unbinned = len(ast_obs)-12-1, len(ast_obs)-1, (len(ast_obs)-1)*8 - 12
         else:
             nu, Nobs, nu_unbinned = len(ast_obs) - 12, len(ast_obs), len(ast_obs)*8 - 12  
-        chi2_red_binned = np.sum(resid_func(p0)**2)/nu
+        chi2_red_binned = np.sum(resid**2)/nu
         chi2_red_unbinned = predict_reduced_chi2_unbinned_data(chi2_red_binned = chi2_red_binned, n_param = 12, N_points = Nobs, Nbin=8)
         if use_transit_level_statistics(nss_statistics, binned):
             cc = transit_level_F2_and_error_inflation(chi2_red_binned, nu)[1]
@@ -1206,7 +1261,11 @@ def fit_5par_solution_only(t_ast_yr, psi, plx_factor, ast_obs, ast_err, binned =
     return [mu[0], mu[1], mu[2], mu[3], mu[4], sigma_mu[0], sigma_mu[1], sigma_mu[2], sigma_mu[3], sigma_mu[4], ruwe, sigma5d_max]
         
 
-def fit_full_astrometric_cascade(t_ast_yr, psi, plx_factor, ast_obs, ast_err, c_funcs, verbose=False, show_residuals=False, binned = True, ruwe_min = 1.4, skip_acceleration=False, reject_outlier=False, P_min = 10, optimizer="periodogram_multistart_v2", clip_sigma=6.0, max_clipped=2, return_mask=False, nss_statistics='ccd'):
+def fit_full_astrometric_cascade(
+        t_ast_yr, psi, plx_factor, ast_obs, ast_err, c_funcs, verbose=False, show_residuals=False, binned=True,
+        ruwe_min=1.4, skip_acceleration=False, reject_outlier=False, P_min=10,
+        optimizer="periodogram_multistart_v2", clip_sigma=6.0, max_clipped=2, return_mask=False,
+        nss_statistics='ccd', *, legacy_jacobian=False):
     '''
     Fit 1D epoch astrometry with the astrometric cascade.
 
@@ -1240,6 +1299,9 @@ def fit_full_astrometric_cascade(t_ast_yr, psi, plx_factor, ast_obs, ast_err, c_
     them to what a fit to the individual CCD observations would give, as in
     Gaia DR3; "transit" uses the transit-level fit itself. See
     use_transit_level_statistics(). ruwe is not affected.
+
+    Set legacy_jacobian=True to reproduce the fixed-step orbital uncertainties
+    of gaiamock 1.1.0. It does not affect the period search or clipping.
 
     Returns
     -------
@@ -1333,7 +1395,10 @@ def fit_full_astrometric_cascade(t_ast_yr, psi, plx_factor, ast_obs, ast_err, c_
     p0 = [ra_off, dec_off, plx, pmra, pmdec, period, ecc, phi_p, A, B, F, G]
     
     # get some uncertainties 
-    errors, a0_mas, sigma_a0_mas, inc_deg = get_uncertainties_at_best_fit_binary_solution(t_ast_yr = t_ast_yr, psi = psi, plx_factor = plx_factor, ast_obs = ast_obs, ast_err = ast_err, p0 = p0, c_funcs = c_funcs, binned=binned, reject_outlier=reject_outlier, nss_statistics=nss_statistics)
+    errors, a0_mas, sigma_a0_mas, inc_deg = get_uncertainties_at_best_fit_binary_solution(
+        t_ast_yr, psi, plx_factor, ast_obs, ast_err, p0, c_funcs,
+        binned=binned, reject_outlier=reject_outlier,
+        nss_statistics=nss_statistics, legacy_jacobian=legacy_jacobian)
     sig_ra,sig_dec,sig_parallax,sig_pmra,sig_pmdec,sig_period,sig_ecc,sig_phi_p,sig_A,sig_B, sig_F,sig_G = errors
     
     if reject_outlier:
@@ -1378,7 +1443,9 @@ def fit_full_astrometric_cascade(t_ast_yr, psi, plx_factor, ast_obs, ast_err, c_
     return (return_array, keep) if return_mask else return_array
 
 
-def fit_full_astrometric_cascade_with_parallax_prior(t_ast_yr, psi, plx_factor, ast_obs, ast_err, c_funcs, ruwe_min = 1.25, skip_acceleration=True, P_min = 100, parallax_priors = (0.1, 0.01), nss_statistics='ccd'):
+def fit_full_astrometric_cascade_with_parallax_prior(
+        t_ast_yr, psi, plx_factor, ast_obs, ast_err, c_funcs, ruwe_min=1.25, skip_acceleration=True, P_min=100,
+        parallax_priors=(0.1, 0.01), nss_statistics='ccd', *, legacy_jacobian=False):
     '''
     Fit the astrometric cascade with a Gaussian parallax prior in the orbital fit.
 
@@ -1445,7 +1512,10 @@ def fit_full_astrometric_cascade_with_parallax_prior(t_ast_yr, psi, plx_factor, 
     p0 = [ra_off, dec_off, plx, pmra, pmdec, period, ecc, phi_p, A, B, F, G]
     
     # get some uncertainties 
-    errors, a0_mas, sigma_a0_mas, inc_deg = get_uncertainties_at_best_fit_binary_solution(t_ast_yr = t_ast_yr, psi = psi, plx_factor = plx_factor, ast_obs = ast_obs, ast_err = ast_err, p0 = p0, c_funcs = c_funcs, binned=True, reject_outlier=False, parallax_priors = parallax_priors, nss_statistics=nss_statistics)
+    errors, a0_mas, sigma_a0_mas, inc_deg = get_uncertainties_at_best_fit_binary_solution(
+        t_ast_yr, psi, plx_factor, ast_obs, ast_err, p0, c_funcs,
+        binned=True, reject_outlier=False, parallax_priors=parallax_priors,
+        nss_statistics=nss_statistics, legacy_jacobian=legacy_jacobian)
     sig_ra,sig_dec,sig_parallax,sig_pmra,sig_pmdec,sig_period,sig_ecc,sig_phi_p,sig_A,sig_B, sig_F,sig_G = errors
     
     Nobs, nu, nu_unbinned = len(ast_obs), len(ast_obs) - 12, len(ast_obs)*8 - 12
@@ -1462,7 +1532,9 @@ def fit_full_astrometric_cascade_with_parallax_prior(t_ast_yr, psi, plx_factor, 
     return return_array
 
 
-def fit_full_astrometric_cascade_with_eccentricity_prior(t_ast_yr, psi, plx_factor, ast_obs, ast_err, c_funcs, ruwe_min = 1.25, skip_acceleration=True, P_min = 10, eccentricity_priors = (1.0, 3.0), nss_statistics='ccd'):
+def fit_full_astrometric_cascade_with_eccentricity_prior(
+        t_ast_yr, psi, plx_factor, ast_obs, ast_err, c_funcs, ruwe_min=1.25, skip_acceleration=True, P_min=10,
+        eccentricity_priors=(1.0, 3.0), nss_statistics='ccd', *, legacy_jacobian=False):
     '''
     Fit the astrometric cascade with a beta prior on eccentricity.
 
@@ -1529,7 +1601,10 @@ def fit_full_astrometric_cascade_with_eccentricity_prior(t_ast_yr, psi, plx_fact
     p0 = [ra_off, dec_off, plx, pmra, pmdec, period, ecc, phi_p, A, B, F, G]
     
     # get some uncertainties 
-    errors, a0_mas, sigma_a0_mas, inc_deg = get_uncertainties_at_best_fit_binary_solution(t_ast_yr = t_ast_yr, psi = psi, plx_factor = plx_factor, ast_obs = ast_obs, ast_err = ast_err, p0 = p0, c_funcs = c_funcs, binned=True, reject_outlier=False, eccentricity_priors = eccentricity_priors, nss_statistics=nss_statistics)
+    errors, a0_mas, sigma_a0_mas, inc_deg = get_uncertainties_at_best_fit_binary_solution(
+        t_ast_yr, psi, plx_factor, ast_obs, ast_err, p0, c_funcs,
+        binned=True, reject_outlier=False, eccentricity_priors=eccentricity_priors,
+        nss_statistics=nss_statistics, legacy_jacobian=legacy_jacobian)
     sig_ra,sig_dec,sig_parallax,sig_pmra,sig_pmdec,sig_period,sig_ecc,sig_phi_p,sig_A,sig_B, sig_F,sig_G = errors
     
     Nobs, nu, nu_unbinned = len(ast_obs), len(ast_obs) - 12, len(ast_obs)*8 - 12

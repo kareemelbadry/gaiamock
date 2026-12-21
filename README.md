@@ -67,6 +67,10 @@ The release distribution is licensed under GPL-3.0-or-later because it links to 
 
 The `gaiamock.dr4` module implements the per-source reduction, orbit search, cuts and flags used for the **OpenOrbit** catalog of Gaia DR4 astrometric binaries (El-Badry et al. 2026). The release contains 4,141,690 solutions, including 3,670,350 with `flag_bits == 0`. The [catalog notebook](https://github.com/kareemelbadry/gaiamock/blob/main/docs/dr4_catalog_example.ipynb) compares five refits with `OpenOrbit_v2.4.fits`. The [simulation notebook](https://github.com/kareemelbadry/gaiamock/blob/main/docs/dr4_simulation_demo.ipynb) demonstrates the cuts and flags on mock data.
 
+**Orbit uncertainties in the development version.** For new fits, the GitHub version uses analytic derivatives for ordinary 12-parameter orbits. The fixed step of `1e-8` in 1.1.0 can underestimate the uncertainties in period and semimajor axis, especially when the observations cover only part of an orbit. The orbit search is unchanged, but corrected uncertainties can change selection and flags. The 13-parameter template fits already used analytic derivatives.
+
+To reproduce the v2.4 calculation from a development checkout, pass `legacy_jacobian=True` to `dr4.fit_source` or `dr4.fit_catalog_solution`. This includes high-χ² refits and jackknife trials. The pinned 1.1.0 release below uses the historical calculation without this keyword.
+
 ### Fit a Gaia DR4 source
 
 To run the examples with the OpenOrbit v2.4 fitting code and the Gaia archive client, install the matching release from PyPI.
@@ -107,7 +111,7 @@ Supply **formal** epoch errors in mas, times in years from J2017.5 (TCB), scan a
 
 ### Reading an OpenOrbit fit
 
-`in_catalog` records selection. Only selected solutions have `flag_bits`. Warnings can overlap.
+`in_catalog` records whether this fit passed selection. A new fit can differ from the published v2.4 row. Only selected solutions have `flag_bits`. Warnings can overlap.
 
 | Bit value | Warning |
 |---:|---|

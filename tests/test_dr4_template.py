@@ -109,13 +109,14 @@ def test_omissions_repeat_selection(monkeypatch):
     y += (4. - z0) / z1 * T
     choices = []
 
-    def refit(*args, template, chi2_max, sample_long_period):
+    def refit(*args, template, chi2_max, sample_long_period, legacy_jacobian):
+        assert legacy_jacobian is True
         assert not sample_long_period and chi2_max == 1.5
         choices.append(template is not None)
         return dict(status='orbital', rule_A=True, period_days=241.)
 
     monkeypatch.setattr(catalog, 'fit_and_cut', refit)
-    assert dr4.jackknife(*arr, 1., 0., 241., candidate=T) == (1., 48)
+    assert dr4.jackknife(*arr, 1., 0., 241., candidate=T, legacy_jacobian=True) == (1., 48)
     assert len(choices) == 48 and any(choices) and not all(choices)
 
 

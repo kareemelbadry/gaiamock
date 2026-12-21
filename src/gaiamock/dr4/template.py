@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ..gaiamock import _orbit_derivatives
 from .long_period import _kepler
 
 MIN_TRANSITS = 20
@@ -112,12 +113,9 @@ def _covariance(t, psi, sigma, sol, E, design, q, chi2):
     A, B, F, G = q[-4:]
     se, ce = np.sin(E), np.cos(E)
     c, s = np.cos(psi), np.sin(psi)
-    u, v = A*c + B*s, F*c + G*s
-    b = np.sqrt(1 - ecc**2)
-    dM = (-u*se + v*b*ce) / (1 - ecc*ce)
-    de = dM*se - u - v*ecc*se/b
+    dP, de, dphi = _orbit_derivatives(t, s, c, se, ce, P, ecc, A, B, F, G)
     # Columns are the five astrometric parameters, alpha, A B F G, P, phase, e.
-    J = np.column_stack([design, -2*np.pi*365.25*t/P**2*dM, -dM, de]) / sigma[:, None]
+    J = np.column_stack([design, dP, dphi, de]) / sigma[:, None]
     n, p = J.shape
     # Match the catalog's CCD-equivalent scaling for binned measurements.
     dof = 8*n - p
