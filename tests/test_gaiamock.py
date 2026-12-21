@@ -495,3 +495,152 @@ def test_nss_statistics_validation():
         gaiamock.fit_full_astrometric_cascade(*data, c_funcs, skip_acceleration=True, nss_statistics='bogus')
     with pytest.raises(ValueError, match='binned=True'):
         gaiamock.fit_full_astrometric_cascade(*data, c_funcs, skip_acceleration=True, binned=False, nss_statistics='transit')
+
+
+# ---------------------------------------------------------------- Gaussian parallax prior in the fast objective
+
+def _prior_chi2_fast(c_funcs, data, P, phi_p, ecc, pi0, sig_pi, reject_outlier=False):
+    arrs = [np.ascontiguousarray(a, dtype=np.double) for a in data]
+    pts = [np.ascontiguousarray(np.atleast_1d(a), dtype=np.double) for a in (P, phi_p, ecc)]
+    out = np.zeros(len(pts[0]))
+    c_funcs.get_chi2_astrometry_fast_sequence_prior(
+        ctypes.c_int(len(arrs[0])), *[ctypes.c_void_p(a.ctypes.data) for a in arrs], ctypes.c_int(len(out)),
+        *[ctypes.c_void_p(a.ctypes.data) for a in pts], ctypes.c_int(int(reject_outlier)), ctypes.c_double(pi0),
+        ctypes.c_double(sig_pi), ctypes.c_void_p(out.ctypes.data))
+    return out
+
+
+@pytest.mark.parametrize('pi0, sig_pi', [(5.0, 0.01), (4.0, 0.05), (5.3, 1.0)])
+def test_fast_chi2_with_parallax_prior_matches_gsl(pi0, sig_pi):
+    '''
+    the parallax prior as an extra least-squares row of the fast objective gives the chi2 (data + penalty) of
+    get_chi2_astrometry_parallax_prior(), including for a prior that disagrees with the data
+    '''
+    rng = np.random.default_rng(5)
+    c_funcs = gaiamock.read_in_C_functions()
+    data = synthetic_epoch_astrometry(rng, c_funcs, period=700.0, ecc=0.6)
+    pts = [(700.0, 1.0, 0.6), (31.7, 4.0, 0.0), (12.3, 0.2, 0.95), (9000.0, 5.5, 0.4), (365.25, 3.0, 0.99)]
+    fast = _prior_chi2_fast(c_funcs, data, *zip(*pts), pi0, sig_pi)
+    for (P, phi_p, ecc), f in zip(pts, fast):
+        chi2_gsl, _ = gaiamock.get_astrometric_chi2(*data, P, phi_p, ecc, c_funcs, parallax_priors=(pi0, sig_pi))
+        assert f == pytest.approx(chi2_gsl, rel=1e-9)
+    # no prior (sigma <= 0) is the plain fast chi2
+    plain = fast_chi2_sequence(c_funcs, data, *zip(*pts), False)
+    np.testing.assert_array_equal(_prior_chi2_fast(c_funcs, data, *zip(*pts), pi0, 0.0), plain)
+
+
+def test_fast_chi2_with_parallax_prior_reject_outlier():
+    '''with reject_outlier, the worst data epoch is dropped (never the prior row): equal to refitting without it'''
+    rng = np.random.default_rng(1)
+    c_funcs = gaiamock.read_in_C_functions()
+    data = [np.array(a) for a in synthetic_epoch_astrometry(rng, c_funcs, period=700.0, ecc=0.6)]
+    data[3][10] += 2.0
+    P, phi_p, ecc, pi0, sig_pi = 700.0, 1.0, 0.6, 4.0, 0.01        # prior 100 sigma off: its row has the largest residual
+    rej = _prior_chi2_fast(c_funcs, data, P, phi_p, ecc, pi0, sig_pi, reject_outlier=True)[0]
+    keep = np.arange(len(data[0])) != 10
+    ref, _ = gaiamock.get_astrometric_chi2(*[a[keep] for a in data], P, phi_p, ecc, c_funcs, parallax_priors=(pi0, sig_pi))
+    assert rej == pytest.approx(ref, rel=1e-9)
+
+
+def test_v2_search_with_parallax_prior():
+    '''
+    sigma <= 0 reproduces the plain v2 search exactly; a tight prior at the true parallax recovers the orbit, and the
+    v2 search does at least as well as the annealing search on the same objective
+    '''
+    rng = np.random.default_rng(42)
+    c_funcs = gaiamock.read_in_C_functions()
+    data = synthetic_epoch_astrometry(rng, c_funcs, period=300.0, ecc=0.3, a0_mas=3.0)
+    L = np.array([10.0, 0, 0])
+    plain = gaiamock.fit_orbital_solution_nonlinear(*data, c_funcs, L=L)
+    np.testing.assert_array_equal(gaiamock.fit_orbital_solution_nonlinear_with_parallax_prior(*data, c_funcs, L=L, pi0=5.0, sig_pi=0.0), plain)
+    for pi0, sig_pi in [(5.0, 0.005), (5.0, 0.05)]:
+        res = gaiamock.fit_orbital_solution_nonlinear_with_parallax_prior(*data, c_funcs, L=L, pi0=pi0, sig_pi=sig_pi)
+        assert res[0] == pytest.approx(300.0, rel=0.02) and res[2] == pytest.approx(0.3, abs=0.05)
+        ann = gaiamock.fit_orbital_solution_nonlinear_with_parallax_prior(*data, c_funcs, L=L, pi0=pi0, sig_pi=sig_pi, optimizer='annealing')
+        chi2 = [gaiamock.get_astrometric_chi2(*data, *x, c_funcs, parallax_priors=(pi0, sig_pi))[0] for x in (res, ann)]
+        assert chi2[0] <= chi2[1] + 1e-6
+
+
+def test_runner_up_and_likelihoods_with_parallax_prior(monkeypatch):
+    '''the runner-up search and the rejection-sampling likelihoods take the prior too'''
+    rng = np.random.default_rng(42)
+    c_funcs = gaiamock.read_in_C_functions()
+    data = [np.ascontiguousarray(a, dtype=np.double) for a in synthetic_epoch_astrometry(rng, c_funcs, period=300.0, ecc=0.3, a0_mas=3.0)]
+    vp = lambda x: ctypes.c_void_p(x.ctypes.data)
+    L, U = np.array([10.0, 0, 0]), np.array([1e4, 2 * np.pi, 0.99])
+    pi0, sig_pi = 5.0, 0.01
+    out8 = np.zeros(8); out4 = np.zeros(4)
+    c_funcs.run_astfit_periodogram_multistart_v2_runner_up_prior(*map(vp, data), vp(L), vp(U), vp(out8), ctypes.c_int(len(data[0])), ctypes.c_int(0), ctypes.c_double(pi0), ctypes.c_double(sig_pi))
+    c_funcs.run_astfit_periodogram_multistart_v2_prior(*map(vp, data), vp(L), vp(U), vp(out4), ctypes.c_int(len(data[0])), ctypes.c_int(0), ctypes.c_double(pi0), ctypes.c_double(sig_pi))
+    np.testing.assert_array_equal(out8[:4], out4)
+    assert out8[7] > out8[3] and abs(np.log(out8[4] / out8[0])) > 0.05
+    P = rng.uniform(10., 1.e4, 2000)
+    phi_p = rng.uniform(0, 2 * np.pi, len(P))
+    ecc = rng.uniform(0, .99, len(P))
+    monkeypatch.setattr(gaiamock.joblib, "cpu_count", lambda: 1)
+    lnL = gaiamock.get_astrometric_likelihoods(*data, (P, ecc, phi_p), parallax_priors=(pi0, sig_pi))
+    np.testing.assert_allclose(lnL, -0.5 * _prior_chi2_fast(c_funcs, data, P, phi_p, ecc, pi0, sig_pi), rtol=1e-12)
+
+
+def test_clip_with_parallax_prior():
+    '''clipping with a prior removes the outliers, never the prior, and equals the prior fit to the kept epochs'''
+    c_funcs = gaiamock.read_in_C_functions()
+    data = [np.array(a) for a in synthetic_epoch_astrometry(np.random.default_rng(11), c_funcs, period=300.0, ecc=0.3, a0_mas=0.5)]
+    bad = [5, 30, 31, 60]
+    data[3][bad] += np.array([1.5, -2.0, 1.0, -1.2])
+    kw = dict(pi0=5.0, sig_pi=0.01)
+    res, keep = gaiamock.fit_orbital_solution_nonlinear_with_parallax_prior(*data, c_funcs, reject_outlier='clip', max_clipped=4, return_mask=True, **kw)
+    np.testing.assert_array_equal(np.flatnonzero(~keep), bad)
+    good = [a[keep] for a in data]
+    np.testing.assert_allclose(res, gaiamock.fit_orbital_solution_nonlinear_with_parallax_prior(*good, c_funcs, **kw), rtol=1e-10)
+    plain, keep0 = gaiamock.fit_orbital_solution_nonlinear(*data, c_funcs, reject_outlier='clip', max_clipped=4, return_mask=True)
+    res0, keep1 = gaiamock.fit_orbital_solution_nonlinear_with_parallax_prior(*data, c_funcs, reject_outlier='clip', max_clipped=4, return_mask=True, pi0=5.0, sig_pi=0.0)
+    np.testing.assert_array_equal(res0, plain); np.testing.assert_array_equal(keep0, keep1)
+
+
+def test_cascade_with_parallax_prior():
+    '''
+    the prior cascade (now the main cascade with parallax_priors) pins the parallax, shrinks its uncertainty, and
+    uses the data chi2 for F2; a weak prior gives the plain fit back
+    '''
+    c_funcs = gaiamock.read_in_C_functions()
+    data = [np.array(a) for a in synthetic_epoch_astrometry(np.random.default_rng(42), c_funcs, period=300.0, ecc=0.3, a0_mas=3.0, ast_err=0.3)]
+    kw = dict(skip_acceleration=True, ruwe_min=0, P_min=10)
+    free = gaiamock.fit_full_astrometric_cascade(*data, c_funcs, **kw)
+    tight = gaiamock.fit_full_astrometric_cascade_with_parallax_prior(*data, c_funcs, parallax_priors=(5.0, 0.002), **kw)
+    assert tight[0] == pytest.approx(5.0, abs=0.004) and tight[1] < 0.003 < free[1]
+    assert tight[10] == pytest.approx(300.0, rel=0.02)
+    weak = gaiamock.fit_full_astrometric_cascade_with_parallax_prior(*data, c_funcs, parallax_priors=(5.0, 1e4), **kw)
+    np.testing.assert_allclose(weak, free, rtol=1e-5, atol=1e-8)
+    res, keep = gaiamock.fit_full_astrometric_cascade_with_parallax_prior(*data, c_funcs, parallax_priors=(5.0, 0.002), reject_outlier='clip', return_mask=True, **kw)
+    assert keep.all()
+    with pytest.raises(ValueError):
+        gaiamock.fit_full_astrometric_cascade_with_parallax_prior(*data, c_funcs, parallax_priors=(5.0, 0.002), reject_outlier=True, **kw)
+
+
+def test_parallax_penalty_excluded_from_fit_statistics():
+    lib = gaiamock.read_in_C_functions()
+    data = synthetic_epoch_astrometry(np.random.default_rng(42), lib, ast_err=.3)
+    prior = (4.5, .05)
+    result = gaiamock.fit_full_astrometric_cascade(
+        *data, lib, ruwe_min=0, skip_acceleration=True, parallax_priors=prior, nss_statistics="transit")
+    orbit = result[10], result[12], result[14]
+    cost, mu = gaiamock.get_astrometric_chi2(*data, *orbit, lib, parallax_priors=prior)
+    model = gaiamock.get_residuals_12par_solution(*data, orbit, lib, mu_linear=mu)
+    chi2 = np.sum(((data[3] - model)/data[4])**2)
+    assert cost - chi2 > 1
+    assert cost == pytest.approx(chi2 + ((mu[4] - prior[0])/prior[1])**2, rel=1.e-9)
+    dof = len(model) - 12
+    assert result[21] == pytest.approx(gaiamock.transit_level_F2_and_error_inflation(chi2/dof, dof)[0])
+
+
+def test_parallax_prior_clip_fallback_keeps_constraint():
+    lib = gaiamock.read_in_C_functions()
+    data = synthetic_epoch_astrometry(np.random.default_rng(11), lib)
+    data[3][10] += 2.
+    opts = dict(pi0=4.8, sig_pi=.005)
+    fit = gaiamock.fit_orbital_solution_nonlinear_with_parallax_prior
+    all_epochs = fit(*data, lib, **opts)
+    restored, keep = fit(*data, lib, **opts, reject_outlier="clip", max_clipped=0, return_mask=True)
+    assert keep.all()
+    np.testing.assert_array_equal(restored, all_epochs)
