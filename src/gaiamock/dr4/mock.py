@@ -8,7 +8,7 @@ inject a signal into real reduced epochs and pass their transit IDs to gaiamock.
   predicted transit becomes an accepted epoch for a source of this G (and, optionally, local source density), as measured
   from the DR4 data (data/acceptance_vs_G.csv; about 0.80 at 13 < G < 19 overall).
 * Uncertainties: the formal epoch error is the median formal error of DR4 sources with this G and BP-RP
-  (data/epoch_error_grid.csv); the actual scatter is k(G, BP-RP) times larger (data/k_grid.csv). The returned ast_err are the
+  (data/epoch_error_grid.csv); the actual scatter is k(G, BP-RP) times larger (k_for_fit). The returned ast_err are the
   formal errors, as in the archive, so the fit applies k exactly as for real data.
 * Signal: the five-parameter motion plus a Keplerian photocenter orbit, in the model of the orbit fit:
     eta = (dra + pmra t) sin psi + (ddec + pmdec t) cos psi + parallax f_plx + (B X + G Y) sin psi + (A X + F Y) cos psi,
@@ -20,7 +20,7 @@ import numpy as np
 
 from .. import gaiamock as gm
 from .epochs import JD_FIRST, JD_LAST, REFERENCE_JD
-from .uncertainties import epoch_error_scale, formal_epoch_error, read_table
+from .uncertainties import formal_epoch_error, k_for_fit, read_table
 
 _ACC = None
 _COLS = ['scanAngle[rad]', 'parallaxFactorAlongScan', 'ObservationTimeAtBarycentre[BarycentricJulianDateInTCB]']
@@ -102,11 +102,11 @@ def predict_epoch_astrometry(ra, dec, phot_g_mean_mag, bp_rp=np.nan, parallax=1.
     t, psi, pf = epochs if epochs is not None else dr4_epochs(ra, dec, phot_g_mean_mag, density_deg2=density_deg2, rng=rng)
     A, B, F, G = thiele_innes(a0_mas, inc, Omega, omega) if period is not None else (0., 0., 0., 0.)
     eta = model_al(t, psi, pf, parallax, pmra, pmdec, period=period, ecc=ecc, Tp=Tp, A=A, B=B, F=F, G=G, c_funcs=c_funcs)
-    err = float(formal_epoch_error(phot_g_mean_mag, bp_rp))
+    color = np.nan if bp_rp is None else bp_rp
+    err = float(formal_epoch_error(phot_g_mean_mag, color))
     if not np.isfinite(err):
         raise ValueError('no DR4 epoch uncertainty at G = %s, BP-RP = %s' % (phot_g_mean_mag, bp_rp))
-    k = float(epoch_error_scale(phot_g_mean_mag, bp_rp))
-    k = k if np.isfinite(k) else 1.0
+    k, _ = k_for_fit(phot_g_mean_mag, color)
     n = len(t)
     return dict(t_ast_yr=np.asarray(t, float), psi=np.asarray(psi, float), plx_factor=np.asarray(pf, float),
                 ast_obs=eta + rng.normal(0., k * err, n), ast_err=np.full(n, err), sigma=np.full(n, k * err), k=k)

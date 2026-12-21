@@ -223,3 +223,24 @@ def test_covariance_and_campbell():
     np.testing.assert_allclose([A, B, F, G], r['parameters'][8:], rtol=1e-8, atol=1e-10)
     assert abs(vals[9] - r['inclination_deg']) < 1e-6 and abs(np.sqrt(cov[8, 8]) / r['sigma_a0_mas'] - 1) < 1e-6
     assert abs(np.degrees(1.0) - vals[9]) < 5 * np.sqrt(cov[9, 9]) and abs(40. - vals[7]) < 5 * np.sqrt(cov[7, 7])
+
+
+def test_predict_epoch_astrometry_uses_k_for_fit():
+    t, psi, pf = _epochs(90, seed=7)
+    # Bright star (G < 6): mock scale must match k_for_fit so fit_catalog_solution sees unit-variance single-star noise.
+    G, bp_rp = 5.85, -0.05
+    k_expected, origin = D4.k_for_fit(G, bp_rp)
+    assert origin == U.ORIGIN_BRIGHT_GATE4 and not np.isclose(k_expected, D4.epoch_error_scale(G, bp_rp))
+    chi2_vals = []
+    for seed in range(25):
+        d = D4.predict_epoch_astrometry(0., 0., G, bp_rp, parallax=10., epochs=(t, psi, pf), rng=seed)
+        assert d['k'] == k_expected
+        np.testing.assert_allclose(d['sigma'], d['ast_err'] * k_expected, rtol=1e-12)
+        r = D4.fit_catalog_solution(d['t_ast_yr'], d['psi'], d['plx_factor'], d['ast_obs'], d['ast_err'], G, bp_rp, 0., run_jackknife=False)
+        chi2_vals.append(r['chi2_5_dof'])
+    assert 0.85 < float(np.mean(chi2_vals)) < 1.15
+    # Control (G >= 6 populated cell, and bp_rp=None): unchanged from epoch_error_scale / k_for_fit.
+    d15 = D4.predict_epoch_astrometry(0., 0., 15., 1.0, parallax=3., epochs=(t, psi, pf), rng=1)
+    assert d15['k'] == D4.epoch_error_scale(15., 1.0) == D4.k_for_fit(15., 1.0)[0]
+    d15_none = D4.predict_epoch_astrometry(0., 0., 15., None, parallax=3., epochs=(t, psi, pf), rng=1)
+    assert d15_none['k'] == D4.k_for_fit(15., np.nan)[0]
