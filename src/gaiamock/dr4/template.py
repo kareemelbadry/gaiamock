@@ -143,6 +143,7 @@ def _fit_joint(c_funcs, t, psi, pf, y, sigma, template, pmin):
     b = y / sigma
     # Four clipping updates, a final fit and, if too many points were
     # rejected, one last fit on all transits.
+    fallback = False
     for step in range(6):
         sol = _search(c_funcs, *(a[keep] for a in arrays), pmin, 1.e4)
         P, phi, ecc = sol[:3]
@@ -158,15 +159,16 @@ def _fit_joint(c_funcs, t, psi, pf, y, sigma, template, pmin):
         chi2 = r @ r
         if not np.isclose(chi2, sol[3], rtol=1.e-6, atol=2.e-5):
             raise ArithmeticError('Inconsistent profiled chi2')
-        if step < 4:
+        if not fallback and step < 4:
             trial = np.abs(residual) < 4 * max(1., 1.4826*np.median(np.abs(r)))
             if trial.sum() < MIN_TRANSITS:
                 trial[:] = True
             if not np.array_equal(keep, trial):
                 keep = trial
                 continue
-        if (~keep).sum() > 3:
+        if not fallback and (~keep).sum() > 3:
             keep[:] = True
+            fallback = True
             continue
         break
     cov = _covariance(t[keep], psi[keep], sigma[keep], sol, E[keep], design[keep], q, chi2)
