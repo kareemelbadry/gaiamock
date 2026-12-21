@@ -22,6 +22,7 @@ tentative_parallax_bias from DR4 gaia_source. The fit proceeds as follows.
 The result is in_catalog = first_pass and rule_A and the magnitude cuts. Bit 32 marks reduced orbital chi2 >= 1.5.
 OpenOrbit v2.4 retains the v2.3 fits and adds those with 1.5 <= reduced orbital chi2 < 2.
 fit_source supplies the transit IDs and perspective inputs and applies the gate-4 rule for G < 6.
+Ordinary fits now use analytic derivatives for their uncertainties. Pass legacy_jacobian=True for the v2.4 calculation.
 '''
 import time
 
@@ -250,7 +251,7 @@ def _bias_table():
 
 
 # ------------------------------------------------------------------------------------------------- the orbit fit
-def fit_orbit(t, psi, pf, y, e, k, parallax_bias_mas, pmin, template=None):
+def fit_orbit(t, psi, pf, y, e, k, parallax_bias_mas, pmin, template=None, *, legacy_jacobian=False):
     '''
     The orbit with clipping and an optional, already selected template. e are the formal errors; they are multiplied by k.
     Returns the result dict and the boolean mask of the kept epochs (None unless an orbit was fitted).
@@ -291,7 +292,8 @@ def fit_orbit(t, psi, pf, y, e, k, parallax_bias_mas, pmin, template=None):
                 key = 'sigma_parallax_mas' if i == 2 else 'sigma_' + THETA_NAMES[i]
                 out[key] = float(std[i])
         else:
-            res, keep = gm.fit_full_astrometric_cascade(t_ast_yr=t, psi=psi, plx_factor=pf, ast_obs=y, ast_err=e, c_funcs=C, P_min=pmin, **OPTIONS)
+            res, keep = gm.fit_full_astrometric_cascade(
+                t, psi, pf, y, e, C, P_min=pmin, legacy_jacobian=legacy_jacobian, **OPTIONS)
             res = np.asarray(res, dtype=float); keep = np.asarray(keep, bool)
             assert res.shape == (23,) and keep.shape == y.shape
         out['n_clipped'] = float((~keep).sum())
@@ -320,8 +322,9 @@ def fit_orbit(t, psi, pf, y, e, k, parallax_bias_mas, pmin, template=None):
             errors_ok = np.isfinite(res[[1, 3, 5, 7, 9, 11, 13, 15, 18]]).all() and np.all(res[[1, 3, 5, 7, 9, 11, 13, 15, 18]] > 0)
             errors_ok = bool(errors_ok and np.isclose(a0, res[17], rtol=1e-7, atol=1e-9))
             # the covariance behind the uncertainties (the cascade's settings: binned, CCD-level statistics); its diagonal gives res[1::2]
-            cov = gm.get_uncertainties_at_best_fit_binary_solution(t, psi, pf, y, e, theta, C, binned=OPTIONS['binned'], reject_outlier=False,
-                                                                   return_covariance=True)[4]
+            cov = gm.get_uncertainties_at_best_fit_binary_solution(
+                t, psi, pf, y, e, theta, C, binned=OPTIONS['binned'], reject_outlier=False,
+                return_covariance=True, legacy_jacobian=legacy_jacobian)[4]
         out['covariance'] = cov
         cvals, ccov = campbell_elements(theta, cov)
         sc = np.sqrt(np.diag(ccov)) if np.all(np.isfinite(ccov)) else np.full(12, np.nan)
@@ -359,14 +362,15 @@ def _extension_candidate(r):
             and 1.49999 <= r['reduced_chi2_orbit'] < 2.00001)
 
 
-def fit_and_cut(t, psi, pf, y, e, k, parallax_bias_mas, source_id=0, *, template=None, chi2_max=CHI2_MAX, sample_long_period=True):
+def fit_and_cut(t, psi, pf, y, e, k, parallax_bias_mas, source_id=0, *, template=None, chi2_max=CHI2_MAX,
+                sample_long_period=True, legacy_jacobian=False):
     '''
     Steps 2-5 for a source that passed triage with the selected template or None. The orbit, basic cuts, scan-angle test,
     runner-up search, catalog rule and long-period sampling. e are formal errors.
     '''
     plx5, splx5 = five_param(t, psi, pf, y, e * k)
     pmin = 1.0 if (np.isfinite(plx5) and plx5 - parallax_bias_mas > PLX_PMIN1 and plx5 / splx5 > PLX_SNR_PMIN1) else 10.0
-    r, keep = fit_orbit(t, psi, pf, y, e, k, parallax_bias_mas, pmin, template=template)
+    r, keep = fit_orbit(t, psi, pf, y, e, k, parallax_bias_mas, pmin, template=template, legacy_jacobian=legacy_jacobian)
     r.update(parallax_5p_mas=plx5, sigma_parallax_5p_mas=splx5, p_min_days=pmin)
     for name in RUNNER_NAMES:
         r.setdefault(name, np.nan)
@@ -405,7 +409,7 @@ def fit_and_cut(t, psi, pf, y, e, k, parallax_bias_mas, source_id=0, *, template
 
 # ------------------------------------------------------------------------------------------------- flags and jackknife
 def jackknife(t, psi, plx_factor, ast_obs, ast_err, k, parallax_bias_mas, period_days, source_id=0,
-              *, candidate=None, phot_g_mean_mag=None, chi2_max=CHI2_FLAG):
+              *, candidate=None, phot_g_mean_mag=None, chi2_max=CHI2_FLAG, legacy_jacobian=False):
     '''
     Leave-one-visibility-period-out refits (groups of epochs separated by > 4 d) with the full recipe of fit_and_cut.
     Pass the full candidate template, even for an ordinary fit, to repeat model selection for each omission.
@@ -438,7 +442,7 @@ def jackknife(t, psi, plx_factor, ast_obs, ast_err, k, parallax_bias_mas, period
             ok.append(False)
             continue
         x = fit_and_cut(*sub, k, parallax_bias_mas, source_id, template=selected,
-                        chi2_max=chi2_max, sample_long_period=False)
+                        chi2_max=chi2_max, sample_long_period=False, legacy_jacobian=legacy_jacobian)
         recovered = x['status'] == 'orbital' and x['rule_A'] and abs(np.log10(x['period_days'] / period_days)) < JACK_DLOGP
         if recovered and full_selection and phot_g_mean_mag is not None:
             recovered = phot_g_mean_mag + 5*np.log10(x['parallax_fitted_mas']/100.) < MG_FIT_MAX
@@ -471,7 +475,8 @@ def flag_bits(r, jack_frac=np.nan, ipd_frac_multi_peak=None):
 
 # ------------------------------------------------------------------------------------------------- one source, end to end
 def fit_catalog_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, phot_g_mean_mag, bp_rp, tentative_parallax_bias,
-                         source_id=0, ipd_frac_multi_peak=None, k=None, run_jackknife='auto', perspective=None, transit_id=None):
+                         source_id=0, ipd_frac_multi_peak=None, k=None, run_jackknife='auto', perspective=None, transit_id=None,
+                         *, legacy_jacobian=False):
     '''
     Fit one source as for OpenOrbit v2.4 and return the fit and selection diagnostics as a dict.
 
@@ -494,6 +499,10 @@ def fit_catalog_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, phot_g_mea
         then corrected for perspective acceleration (epochs.perspective_correction) if the correction is worth more than
         PERSPECTIVE_DCHI2_MIN = 1 in chi2 after a five-parameter fit (result keys perspective_dchi2, perspective_corrected).
         Set PERSPECTIVE_DCHI2_MIN = 0 to always correct.
+
+    legacy_jacobian: True reproduces the fixed-step derivatives of ordinary OpenOrbit v2.4 fits, including
+        refits and jackknife trials. The default analytic derivatives can change uncertainties, cuts and flags
+        for poorly constrained long periods. Template fits always use analytic derivatives.
 
     Main keys: status, in_catalog (= first_pass and rule_A and finite G and M_G_fit < MG_FIT_MAX), first_pass (passes the basic cuts), rule_A,
     M_G_fit (G + 5 log10(parallax_fitted_mas / 100), before parallax bias correction), period_days,
@@ -565,10 +574,10 @@ def fit_catalog_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, phot_g_mea
     # Preserve the original ordinary solutions below 1.5. Only candidates for the
     # extension need a second search. Defer scan tests and sampling until then.
     limit = CHI2_FLAG if k != refit_k else CHI2_MAX
-    x = fit_and_cut(*arr, k, fit_bias, source_id, template=selected, chi2_max=limit)
+    x = fit_and_cut(*arr, k, fit_bias, source_id, template=selected, chi2_max=limit, legacy_jacobian=legacy_jacobian)
     if k != refit_k and not x['rule_A'] and (p_corr or _extension_candidate(x)):
         # The extension cannot replace an earlier solution or add a new one below 1.5.
-        refit = fit_and_cut(*arr, refit_k, fit_bias, source_id)
+        refit = fit_and_cut(*arr, refit_k, fit_bias, source_id, legacy_jacobian=legacy_jacobian)
         if refit.get('reduced_chi2_orbit', np.nan) >= CHI2_FLAG:
             x = refit
             c5 = triage(*arr[:4], arr[4]*refit_k)[2]
@@ -600,7 +609,8 @@ def fit_catalog_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, phot_g_mea
             # The original sample kept its 1.5 limit. Only the extension used 2.0 in omissions.
             limit = CHI2_MAX if r['reduced_chi2_orbit'] >= CHI2_FLAG else CHI2_FLAG
             r['jack_frac'], r['jack_n_visits'] = jackknife(*arr, refit_k, fit_bias, r['period_days'], source_id,
-                                                           candidate=candidate, phot_g_mean_mag=phot_g_mean_mag, chi2_max=limit)
+                                                           candidate=candidate, phot_g_mean_mag=phot_g_mean_mag, chi2_max=limit,
+                                                           legacy_jacobian=legacy_jacobian)
         r['flag_bits'] = flag_bits(r, r['jack_frac'], ipd_frac_multi_peak)
         r['flag'] = 'suspicious' if r['flag_bits'] > 0 else 'ok'
     keep = np.ones(len(arr[0]), bool)
@@ -611,11 +621,11 @@ def fit_catalog_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, phot_g_mea
     return r
 
 
-def fit_source(source_id, run_jackknife='auto', verbose=True):
+def fit_source(source_id, run_jackknife='auto', verbose=True, *, legacy_jacobian=False):
     '''
     Download the DR4 epoch astrometry and gaia_source row of one source from the ESA archive, reduce the epochs (with the
     gate-4 rule if G < 6, as the catalog), and fit them as for the catalog (with the perspective-acceleration rule). Returns (result dict of fit_catalog_solution,
-    epochs dict, gaia_source dict).
+    epochs dict, gaia_source dict). Set legacy_jacobian=True to replay the v2.4 uncertainty calculation.
     '''
     from .epochs import download_epoch_astrometry, query_gaia_source, reduce_epoch_astrometry, perspective_inputs, GATE4_G_MAX
     gs = query_gaia_source(source_id)
@@ -627,5 +637,6 @@ def fit_source(source_id, run_jackknife='auto', verbose=True):
                                                             '; gate-4 rule: %d CCDs accepted' % ep['n_gate4_ccds'] if gate4 else ''))
     r = fit_catalog_solution(ep['t_ast_yr'], ep['psi'], ep['plx_factor'], ep['ast_obs'], ep['ast_err'], gs['phot_g_mean_mag'], gs['bp_rp'],
                              gs['tentative_parallax_bias'], source_id=source_id, ipd_frac_multi_peak=gs['ipd_frac_multi_peak'],
-                             run_jackknife=run_jackknife, perspective=perspective_inputs(gs), transit_id=ep['transit_id'])
+                             run_jackknife=run_jackknife, perspective=perspective_inputs(gs), transit_id=ep['transit_id'],
+                             legacy_jacobian=legacy_jacobian)
     return r, ep, gs
