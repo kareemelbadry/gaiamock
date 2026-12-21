@@ -223,3 +223,35 @@ def test_covariance_and_campbell():
     np.testing.assert_allclose([A, B, F, G], r['parameters'][8:], rtol=1e-8, atol=1e-10)
     assert abs(vals[9] - r['inclination_deg']) < 1e-6 and abs(np.sqrt(cov[8, 8]) / r['sigma_a0_mas'] - 1) < 1e-6
     assert abs(np.degrees(1.0) - vals[9]) < 5 * np.sqrt(cov[9, 9]) and abs(40. - vals[7]) < 5 * np.sqrt(cov[7, 7])
+
+
+def test_scan_test_clears_partial_harmonics_on_failure():
+    from gaiamock.dr4 import rules, scan_test as sas
+    c = gaiamock.read_in_C_functions()
+    # Four distinct scan angles: h=3 is identifiable, but h=5 is rank-deficient and fails evaluate().
+    t = np.linspace(-2.5, 2.5, 20)
+    psi = np.tile([0.1, 0.9, 1.7, 2.5], 5)
+    pf = 0.6 * np.sin(2 * np.pi * t + 0.3) * np.cos(psi)
+    A, B, F, G = D4.thiele_innes(2.0, 0.8, 0.5, 1.1)
+    P = 1500.0
+    eta = D4.model_al(t, psi, pf, 4.0, 2.0, -1.0, period=P, ecc=0.3, Tp=P / (2 * np.pi), A=A, B=B, F=F, G=G, c_funcs=c)
+    err = np.full(len(t), 0.05)
+    y = eta + np.random.default_rng(12).normal(0, 0.05, len(t))
+    chi2, mu = gaiamock.get_astrometric_chi2(t, psi, pf, y, err, P, 1.0, 0.3, c)
+    theta = np.array([mu[0], mu[2], mu[4], mu[1], mu[3], P, 0.3, 1.0, mu[7], mu[5], mu[8], mu[6]])
+    out = sas.evaluate(t, psi, pf, y, err, theta, gaiamock, c, expected_chi2=chi2)
+    assert out['scan_angle_status'] == 'failed' and not out['scan_angle_tested']
+    assert np.isnan(out['scan_angle_delta_bic']) and np.isnan(out['scan_angle_delta_bic_h3'])
+    assert not bool(rules.passes('A', P, out['scan_angle_delta_bic'], out['scan_angle_delta_bic_h3'], 50.0))
+    assert not bool(rules.passes('A', 500.0, out['scan_angle_delta_bic'], out['scan_angle_delta_bic_h3'], 50.0))
+    # Control: well-sampled scan angles succeed and pass rule A.
+    t2, psi2, pf2 = _epochs(60, seed=12)
+    eta2 = D4.model_al(t2, psi2, pf2, 4.0, 2.0, -1.0, period=P, ecc=0.3, Tp=P / (2 * np.pi), A=A, B=B, F=F, G=G, c_funcs=c)
+    e2 = np.full(len(t2), 0.05)
+    y2 = eta2 + np.random.default_rng(12).normal(0, 0.05, len(t2))
+    chi2_2, mu2 = gaiamock.get_astrometric_chi2(t2, psi2, pf2, y2, e2, P, 1.0, 0.3, c)
+    th2 = np.array([mu2[0], mu2[2], mu2[4], mu2[1], mu2[3], P, 0.3, 1.0, mu2[7], mu2[5], mu2[8], mu2[6]])
+    out2 = sas.evaluate(t2, psi2, pf2, y2, e2, th2, gaiamock, c, expected_chi2=chi2_2)
+    assert out2['scan_angle_status'] == 'tested' and out2['scan_angle_tested']
+    assert np.isfinite(out2['scan_angle_delta_bic']) and np.isfinite(out2['scan_angle_delta_bic_h3'])
+    assert bool(rules.passes('A', P, out2['scan_angle_delta_bic'], out2['scan_angle_delta_bic_h3'], 50.0))

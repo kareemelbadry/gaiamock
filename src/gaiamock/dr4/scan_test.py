@@ -62,20 +62,22 @@ def evaluate(t, psi, pf, y, e, theta, gaiamock, c_funcs, expected_chi2, template
                 c_funcs=c_funcs, reject_outlier=False))
         orbital = profile(np.column_stack([base]+orbit_columns), y, e, 3)
         np.testing.assert_allclose(orbital['formal_chi2'], expected_chi2, rtol=1e-7, atol=1e-5)
-        X = base; models = []
+        X = base; models = []; per_h = {}
         for h in CONFIG['harmonics']:
             X = np.column_stack([X, np.sin(h*psi), np.cos(h*psi)])
             if len(y) <= X.shape[1]+1: continue
             candidate = profile(X, y, e); candidate['harmonic'] = h; models.append(candidate)
-            out['scan_angle_delta_bic_h'+str(h)] = min(x['bic'] for x in models)-orbital['bic']
+            per_h['scan_angle_delta_bic_h'+str(h)] = min(x['bic'] for x in models)-orbital['bic']
         if not models: raise ValueError('No identifiable scan model')
         best = min(models, key=lambda x:x['bic']); delta = best['bic']-orbital['bic']
+        out.update(per_h)
         out.update(scan_angle_tested=True, scan_angle_status='tested',
                    scan_angle_delta_bic=delta, scan_angle_flag=bool(delta<0),
                    scan_angle_pass=bool(delta>=0), scan_angle_bic_orbit=orbital['bic'],
                    scan_angle_bic_scan=best['bic'], scan_angle_best_harmonic=best['harmonic'],
                    scan_angle_formal_chi2=orbital['formal_chi2'])
     except Exception as exc:
+        out = defaults()
         out.update(scan_angle_status='failed', scan_angle_error=type(exc).__name__+': '+str(exc)[:400])
     finally:
         out['scan_angle_cpu_seconds'] = time.process_time()-cpu
