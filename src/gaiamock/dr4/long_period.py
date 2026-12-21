@@ -153,14 +153,33 @@ def _prep(L):
 
 
 def _tkde(Z, cen, Li, ld):
-    """mean Student-t density over the kernels"""
+    """mean wrapped Student-t density over the kernels (periodic in phase)"""
     d = Z[:, None] - cen[None]
-    d2 = _wrap(d[..., 2])
     z0 = d[..., 0] * Li[:, 0, 0]
     z1 = d[..., 0] * Li[:, 1, 0] + d[..., 1] * Li[:, 1, 1]
-    z2 = d[..., 0] * Li[:, 2, 0] + d[..., 1] * Li[:, 2, 1] + d2 * Li[:, 2, 2]
-    b = 1 + (z0 * z0 + z1 * z1 + z2 * z2) / NU
-    return (np.exp(_CT + ld) / (b * b * b * np.sqrt(b))).mean(1)            # (nu + 3)/2 = 3.5
+    z2_base = d[..., 0] * Li[:, 2, 0] + d[..., 1] * Li[:, 2, 1]
+    l22 = Li[:, 2, 2]
+    # Center the periodic sum on the conditional mode of phase given (f, e).
+    u0 = _wrap(d[..., 2] + z2_base / l22)
+    b0 = 1 + (z0 * z0 + z1 * z1) / NU
+    step = 2 * pi * l22
+    z2 = u0 * l22
+    b = b0 + z2 * z2 / NU
+    total = 1.0 / (b * b * b * np.sqrt(b))                                  # (nu + 3)/2 = 3.5
+    if total.size:
+        # Sum +/-2*pi*m images (up to m=32) until every pair converges,
+        # accounting for sqrt(b0) phase broadening in the (f, e) tails.
+        for m in range(1, 33):
+            zm = z2 + m * step
+            bm = b0 + zm * zm / NU
+            term = 1.0 / (bm * bm * bm * np.sqrt(bm))
+            zm = z2 - m * step
+            bm = b0 + zm * zm / NU
+            term += 1.0 / (bm * bm * bm * np.sqrt(bm))
+            total += term
+            if np.max(term / total) < 1e-6:
+                break
+    return (np.exp(_CT + ld) * total).mean(1)
 
 
 def _weights(ln, q, x20):

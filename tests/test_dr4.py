@@ -223,3 +223,34 @@ def test_covariance_and_campbell():
     np.testing.assert_allclose([A, B, F, G], r['parameters'][8:], rtol=1e-8, atol=1e-10)
     assert abs(vals[9] - r['inclination_deg']) < 1e-6 and abs(np.sqrt(cov[8, 8]) / r['sigma_a0_mas'] - 1) < 1e-6
     assert abs(np.degrees(1.0) - vals[9]) < 5 * np.sqrt(cov[9, 9]) and abs(40. - vals[7]) < 5 * np.sqrt(cov[7, 7])
+
+
+def test_long_period_wrapped_tkde():
+    from math import lgamma
+    from gaiamock.dr4 import long_period as LP
+    phi = np.linspace(-np.pi, np.pi, 2048, endpoint=False)
+    dphi = 2 * np.pi / len(phi)
+    cen = np.array([[0.5, 0.5, 0.0]])
+    c2 = np.exp(lgamma((LP.NU + 2) / 2) - lgamma(LP.NU / 2) - np.log(LP.NU * np.pi * 0.15 * 0.15))
+    # Integrating the wrapped 3D Student-t over phase must recover the 2D marginal for narrow, broad, correlated, and far-tail kernels.
+    for rho, sphi, offset in [(0.0, 0.05, 2.5), (0.0, 2.0, 2.5), (0.95, 2.0, 2.5), (0.0, 2.0, 10.0)]:
+        cov = np.array([[0.15**2, 0., rho * 0.15 * sphi], [0., 0.15**2, 0.], [rho * 0.15 * sphi, 0., sphi**2]])
+        Li, ld = LP._prep(np.linalg.cholesky(cov)[None])
+        Z = np.column_stack([np.full_like(phi, 0.5 + offset * 0.15), np.full_like(phi, 0.5), phi])
+        q = LP._tkde(Z, cen, Li, ld)
+        exact = c2 * (1.0 + offset**2 / LP.NU)**(-(LP.NU + 2) / 2)
+        np.testing.assert_allclose(q.sum() * dphi, exact, rtol=1e-4)
+        np.testing.assert_allclose(LP._tkde(Z + [0., 0., 2 * np.pi], cen, Li, ld), q, rtol=1e-12)
+    assert LP._tkde(np.empty((0, 3)), cen, Li, ld).shape == (0,)
+    assert np.isnan(LP._tkde(cen, np.empty((0, 3)), np.empty((0, 3, 3)), np.empty((0,)))).all()
+    # Importance weights for a broad phase proposal over a uniform target must be unbiased on S^1.
+    rng = np.random.default_rng(2026)
+    L = np.array([[[0.15, 0., 0.], [0., 0.15, 0.], [0., 0., 2.0]]])
+    Li, ld = LP._prep(L)
+    n_u, n_t = 3000, 30000
+    Zu = np.c_[rng.uniform(0, 1, n_u), rng.uniform(0, 1, n_u), rng.uniform(-np.pi, np.pi, n_u)]
+    Zt = cen + rng.standard_normal((n_t, 3)) @ L[0].T * np.sqrt(LP.NU / rng.chisquare(LP.NU, n_t))[:, None]
+    Z = np.vstack([Zu, Zt])
+    Zi = Z[(Z[:, 0] >= 0) & (Z[:, 0] <= 1) & (Z[:, 1] >= 0) & (Z[:, 1] <= 1)]
+    w = 1.0 / (n_u / (2 * np.pi) + n_t * LP._tkde(Zi, cen, Li, ld))
+    assert abs(np.sum(w * np.cos(LP._wrap(Zi[:, 2]))) / np.sum(w)) < 0.015
