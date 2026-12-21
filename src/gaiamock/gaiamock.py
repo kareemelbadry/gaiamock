@@ -32,6 +32,8 @@ def read_in_C_functions():
         raise ValueError('You need to compile kepler_solve_astrometry.c!')
     if hasattr(c_funcs, 'get_chi2_astrometry_fast'):
         c_funcs.get_chi2_astrometry_fast.restype = ctypes.c_double
+    if hasattr(c_funcs, 'get_chi2_astrometry_fast_prior'):
+        c_funcs.get_chi2_astrometry_fast_prior.restype = ctypes.c_double
     return c_funcs
     
 def get_astrometric_chi2(t_ast_yr, psi, plx_factor, ast_obs, ast_err, P, phi_p, ecc, c_funcs, reject_outlier=False, 
@@ -272,61 +274,106 @@ def fit_orbital_solution_nonlinear(t_ast_yr, psi, plx_factor, ast_obs, ast_err, 
     raise ValueError('optimizer must be "periodogram_multistart", "periodogram_multistart_full", "periodogram_multistart_v2", "periodogram_multistart_v2_nm", "periodogram_multistart_gsl", "annealing", or "multistart".')
     
     
-def fit_orbital_solution_nonlinear_with_parallax_prior(t_ast_yr, psi, plx_factor, ast_obs, ast_err, c_funcs, 
-    L = np.array([10, 0, 0]), U = np.array([1e4, 2*np.pi, 0.99]), pi0 = 1, sig_pi = 1e4):
-    '''
-    Fit nonlinear orbital parameters with a Gaussian parallax prior.
+def _prior_search_inputs(t, psi, pf, y, err, L, U):
+    """Keep contiguous arrays alive for the duration of the ctypes call."""
+    arrays = [np.ascontiguousarray(a, dtype=np.double) for a in (t, psi, pf, y, err, L, U)]
+    if not arrays[0].size or any(a.ndim != 1 or a.shape != arrays[0].shape for a in arrays[:5]):
+        raise ValueError("Epoch inputs must be nonempty 1D arrays of equal length.")
+    if not np.isfinite(arrays[:5]).all() or np.any(arrays[4] <= 0):
+        raise ValueError("Epoch inputs must be finite with positive uncertainties.")
+    lo, hi = arrays[-2:]
+    if (lo.shape != (3,) or hi.shape != (3,) or not np.isfinite([lo, hi]).all()
+            or np.any(lo >= hi) or lo[0] <= 0 or lo[2] < 0 or hi[2] > 1):
+        raise ValueError("Invalid bounds on period, phase or eccentricity.")
+    return arrays
 
-    This is the annealing-only counterpart of fit_orbital_solution_nonlinear().
-    The prior is parallax = pi0 +/- sig_pi and is included in the nonlinear
-    objective evaluated by the C code. L and U bound (P, phi_p, e).
 
-    Returns
-    -------
-    numpy.ndarray
-        Best-fit nonlinear parameters (P, phi_p, e).
-    '''
+def _prior_optimizer(c_funcs, optimizer, symbol):
+    """Default to v2, with a fallback for older compiled libraries."""
+    fast = getattr(c_funcs, symbol, None)
+    if optimizer is None:
+        return fast
+    if optimizer.lower() in ("annealing", "simulated_annealing"):
+        return None
+    if optimizer.lower() not in ("v2", "default", "periodogram_multistart_v2"):
+        raise ValueError('Use optimizer="v2" or "annealing" with a prior.')
+    if fast is None:
+        raise ValueError(f"Rebuild gaiamock to use {symbol}.")
+    return fast
 
-    t_ast_yr_double = t_ast_yr.astype(np.double)
-    psi_double = psi.astype(np.double)
-    plx_factor_double = plx_factor.astype(np.double)
-    ast_obs_double = ast_obs.astype(np.double)
-    ast_err_double = ast_err.astype(np.double)
-    L_double = L.astype(np.double)
-    U_double = U.astype(np.double)
-    results_array = np.empty(3, dtype = np.double)
 
-    c_funcs.run_astfit_parallax_prior(ctypes.c_void_p(t_ast_yr_double.ctypes.data), ctypes.c_void_p(psi_double.ctypes.data), ctypes.c_void_p(plx_factor_double.ctypes.data), ctypes.c_void_p(ast_obs_double.ctypes.data), ctypes.c_void_p(ast_err_double.ctypes.data), ctypes.c_void_p(L_double.ctypes.data), ctypes.c_void_p(U_double.ctypes.data), ctypes.c_void_p(results_array.ctypes.data), ctypes.c_int(len(t_ast_yr)), ctypes.c_double(pi0), ctypes.c_double(sig_pi))    
-    return results_array
+def fit_orbital_solution_nonlinear_with_parallax_prior(
+        t_ast_yr, psi, plx_factor, ast_obs, ast_err, c_funcs,
+        L=(10., 0., 0.), U=(1e4, 2*np.pi, .99), pi0=1., sig_pi=1e4, optimizer=None,
+        reject_outlier=False, clip_sigma=6., max_clipped=2, return_mask=False):
+    """Fit (P, phi_p, e) with a Gaussian parallax prior in mas.
 
-def fit_orbital_solution_nonlinear_with_eccentricity_prior(t_ast_yr, psi, plx_factor, ast_obs, ast_err, c_funcs, 
-    L = np.array([10, 0, 1e-6]), U = np.array([1e4, 2*np.pi, 0.99]), ecc_a = 1, ecc_b = 3):
-    '''
-    Fit nonlinear orbital parameters with a beta prior on eccentricity.
+    At each trial orbit, minimize data chi2 + ((parallax - pi0)/sig_pi)**2
+    over the linear parameters. A nonpositive sig_pi disables the prior.
+    L and U bound period in days, phase in radians and eccentricity.
 
-    This is the annealing-only counterpart of fit_orbital_solution_nonlinear().
-    The prior is ecc ~ Beta(ecc_a, ecc_b) and is included in the nonlinear
-    objective evaluated by the C code. L and U bound (P, phi_p, e).
+    The default v2 search supports reject_outlier=True (drop the worst
+    epoch at each evaluation) or "clip" (iteratively refit retained epochs).
+    The prior is always retained. With return_mask=True also return the
+    boolean epoch mask, all True unless clipping. Use optimizer="annealing"
+    for the original search without rejection. Omitting optimizer falls
+    back to annealing with an older compiled library.
+    """
+    if not np.isfinite([pi0, sig_pi]).all():
+        raise ValueError("Parallax prior parameters must be finite.")
+    arrays = _prior_search_inputs(t_ast_yr, psi, plx_factor, ast_obs, ast_err, L, U)
+    fast = _prior_optimizer(c_funcs, optimizer, "run_astfit_periodogram_multistart_v2_prior")
+    n = len(arrays[0])
+    result = np.empty(5, dtype=np.double)
+    args = [ctypes.c_void_p(a.ctypes.data) for a in arrays + [result]] + [ctypes.c_int(n)]
+    prior = ctypes.c_double(pi0), ctypes.c_double(sig_pi)
+    keep = None
+    if fast is None:
+        if reject_outlier:
+            raise ValueError('Parallax-prior outlier rejection requires the v2 optimizer.')
+        c_funcs.run_astfit_parallax_prior(*args, *prior)
+    elif isinstance(reject_outlier, str):
+        if reject_outlier.lower() != "clip":
+            raise ValueError('reject_outlier must be False, True or "clip".')
+        if not np.isfinite(clip_sigma) or clip_sigma <= 0 or max_clipped < 0:
+            raise ValueError("clip_sigma must be positive and max_clipped nonnegative.")
+        mask = np.empty(n, dtype=np.double)
+        c_funcs.run_astfit_periodogram_multistart_v2_clip_prior(
+            *args, ctypes.c_void_p(mask.ctypes.data), ctypes.c_double(clip_sigma),
+            ctypes.c_int(int(max_clipped)), *prior)
+        keep = mask > 0.5
+    else:
+        fast(*args, ctypes.c_int(bool(reject_outlier)), *prior)
+    if return_mask:
+        return result[:3], np.ones(n, dtype=bool) if keep is None else keep
+    return result[:3]
 
-    Returns
-    -------
-    numpy.ndarray
-        Best-fit nonlinear parameters (P, phi_p, e).
-    '''
 
-    t_ast_yr_double = t_ast_yr.astype(np.double)
-    psi_double = psi.astype(np.double)
-    plx_factor_double = plx_factor.astype(np.double)
-    ast_obs_double = ast_obs.astype(np.double)
-    ast_err_double = ast_err.astype(np.double)
-    L_double = L.astype(np.double)
-    U_double = U.astype(np.double)
-    results_array = np.empty(3, dtype = np.double)
+def fit_orbital_solution_nonlinear_with_eccentricity_prior(
+        t_ast_yr, psi, plx_factor, ast_obs, ast_err, c_funcs,
+        L=(10., 0., 1e-6), U=(1e4, 2*np.pi, .99), ecc_a=1., ecc_b=3., optimizer=None):
+    """Fit (P, phi_p, e) with a Beta(ecc_a, ecc_b) prior on eccentricity.
 
-    c_funcs.run_astfit_eccentricity_prior(ctypes.c_void_p(t_ast_yr_double.ctypes.data), ctypes.c_void_p(psi_double.ctypes.data), ctypes.c_void_p(plx_factor_double.ctypes.data), ctypes.c_void_p(ast_obs_double.ctypes.data), ctypes.c_void_p(ast_err_double.ctypes.data), ctypes.c_void_p(L_double.ctypes.data), ctypes.c_void_p(U_double.ctypes.data), ctypes.c_void_p(results_array.ctypes.data), ctypes.c_int(len(t_ast_yr)), ctypes.c_double(ecc_a), ctypes.c_double(ecc_b))    
-    return results_array
+    L and U bound period in days, phase in radians and eccentricity.
+    The v2 search minimizes data chi2 minus twice the log prior. For
+    Beta(1, 3) this adds -4 log(1 - e). Use optimizer="annealing" for the
+    original search. Omitting optimizer falls back to annealing with an
+    older compiled library.
+    """
+    if not np.isfinite([ecc_a, ecc_b]).all() or ecc_a <= 0 or ecc_b <= 0:
+        raise ValueError("Beta shape parameters must be finite and positive.")
+    arrays = _prior_search_inputs(t_ast_yr, psi, plx_factor, ast_obs, ast_err, L, U)
+    fast = _prior_optimizer(c_funcs, optimizer, "run_astfit_eccentricity_prior_v2")
+    lo, hi = arrays[-2:]
+    if fast is not None and ((lo[2] == 0 and ecc_a < 1) or (hi[2] == 1 and ecc_b < 1)):
+        raise ValueError("Use interior eccentricity bounds for a divergent Beta density.")
+    run = fast if fast is not None else c_funcs.run_astfit_eccentricity_prior
+    result = np.empty(3, dtype=np.double)
+    run(*(ctypes.c_void_p(a.ctypes.data) for a in arrays + [result]),
+        ctypes.c_int(len(arrays[0])), ctypes.c_double(ecc_a), ctypes.c_double(ecc_b))
+    return result
 
-    
+
 def mcmc_fit_with_thiele_innes_elements(t_ast_yr, psi, plx_factor, ast_obs, ast_err, c_funcs, p0, reject_outlier=False,
     nburn = 2500, nstep = 2500, nwalkers=64, parallax_priors = (None, -1), eccentricity_prior = False, ecc_a = 1, ecc_b = 3):
     '''
@@ -943,9 +990,11 @@ def get_gost_one_position(ra, dec, data_release, binned = True):
         raise ValueError('invalid data_release!')
     return tab[m]
 
-def get_residuals_12par_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, theta_array, c_funcs):
+def get_residuals_12par_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, theta_array, c_funcs, *, mu_linear=None):
     '''
-    this function takes a set of epoch astrometry (as described by t_ast_yr, psi, plx_factor, ast_obs, and ast_err), and a set of nonlinear parameters theta_array = (Porb, phi_p, ecc), and predicts the epoch astrometry. It returns the predicted astrometry. 
+    Predict the along-scan astrometry at theta_array = (period, phase, eccentricity).
+    Use the linear coefficients returned by get_astrometric_chi2 when supplied
+    as mu_linear. Otherwise solve for them without a parallax prior.
     '''
     Cinv = np.diag(1/ast_err**2)  
     period, Tp, ecc = theta_array[0], theta_array[1]*theta_array[0]/(2*np.pi), theta_array[2]
@@ -953,16 +1002,17 @@ def get_residuals_12par_solution(t_ast_yr, psi, plx_factor, ast_obs, ast_err, th
     X = np.cos(EE) - ecc
     Y = np.sqrt(1-ecc**2)*np.sin(EE) 
     M = np.vstack([np.sin(psi), t_ast_yr*np.sin(psi), np.cos(psi), t_ast_yr*np.cos(psi), plx_factor, X*np.sin(psi), Y*np.sin(psi), X*np.cos(psi), Y*np.cos(psi)]).T  
-    mu = np.linalg.solve(M.T @ Cinv @ M, M.T @ Cinv @ ast_obs) 
-    Lambda_pred = np.dot(M, mu) 
+    if mu_linear is None:
+        mu_linear = np.linalg.solve(M.T @ Cinv @ M, M.T @ Cinv @ ast_obs)
+    Lambda_pred = np.dot(M, mu_linear)
     return Lambda_pred
     
-def plot_residuals(t_ast_yr, psi, plx_factor, ast_obs, ast_err, theta_array, c_funcs):
+def plot_residuals(t_ast_yr, psi, plx_factor, ast_obs, ast_err, theta_array, c_funcs, *, mu_linear=None):
     '''
     Plot residuals for a 5-parameter model and a 12-parameter orbital model.
 
     theta_array is the nonlinear orbital tuple (P, phi_p, e). The function
-    solves for the corresponding best-fit linear orbital parameters internally.
+    solves for the linear parameters unless mu_linear is supplied, e.g. from a constrained fit.
     It prints the 5-parameter and binary chi2 values and creates a matplotlib
     figure. It does not return a value.
     '''
@@ -985,7 +1035,8 @@ def plot_residuals(t_ast_yr, psi, plx_factor, ast_obs, ast_err, theta_array, c_f
     ax[0].errorbar(t_ast_yr, ast_obs - Lambda_pred, yerr=ast_err, fmt='k.')
     print('single star chi2: %.2f'  % (np.sum( (ast_obs - Lambda_pred)**2 / ast_err**2 )) )
     
-    Lambda_pred = get_residuals_12par_solution(t_ast_yr = t_ast_yr, psi=psi, plx_factor=plx_factor, ast_obs=ast_obs, ast_err=ast_err, theta_array=theta_array, c_funcs=c_funcs) 
+    Lambda_pred = get_residuals_12par_solution(
+        t_ast_yr, psi, plx_factor, ast_obs, ast_err, theta_array, c_funcs, mu_linear=mu_linear)
         
     print('binary star chi2: %.2f'  % (np.sum( (ast_obs - Lambda_pred)**2 / ast_err**2 )) )
     ax[1].errorbar(t_ast_yr, ast_obs - Lambda_pred, yerr=ast_err, fmt='k.')
@@ -1179,7 +1230,7 @@ def get_uncertainties_at_best_fit_binary_solution(
     parallax_precision = 1.0 / sig_pi**2 if pi0 is not None and sig_pi > 0 else 0.
     ecc_a, ecc_b = eccentricity_priors
     ecc_precision = 0.
-    if ecc_a is not None and ecc_a >= 1 and ecc_b > 1:
+    if ecc_a is not None and ecc_a >= 1 and ecc_b >= 1:
         ecc = np.clip(p0[6], 1e-6, 1.0 - 1e-6)
         ecc_precision = (ecc_a - 1.0) / ecc**2 + (ecc_b - 1.0) / (1 - ecc)**2
 
@@ -1265,7 +1316,8 @@ def fit_full_astrometric_cascade(
         t_ast_yr, psi, plx_factor, ast_obs, ast_err, c_funcs, verbose=False, show_residuals=False, binned=True,
         ruwe_min=1.4, skip_acceleration=False, reject_outlier=False, P_min=10,
         optimizer="periodogram_multistart_v2", clip_sigma=6.0, max_clipped=2, return_mask=False,
-        nss_statistics='ccd', *, legacy_jacobian=False):
+        nss_statistics='ccd', *, legacy_jacobian=False, parallax_priors=(None, -1),
+        eccentricity_priors=(None, -1)):
     '''
     Fit 1D epoch astrometry with the astrometric cascade.
 
@@ -1300,6 +1352,15 @@ def fit_full_astrometric_cascade(
     Gaia DR3; "transit" uses the transit-level fit itself. See
     use_transit_level_statistics(). ruwe is not affected.
 
+    Optional orbital priors (choose one):
+      parallax_priors=(mean_mas, sigma_mas) adds a Gaussian constraint in the
+      search, linear fit and covariance. Use reject_outlier=False or "clip".
+      eccentricity_priors=(a, b) adds a Beta(a, b) prior to the search. Use
+      reject_outlier=False. The covariance includes its curvature for a, b >= 1.
+    The initial single-star and acceleration tests remain unconstrained.
+    F2 and error inflation use the data residuals alone. With either prior,
+    the supported searches are v2 (default) and annealing.
+
     Set legacy_jacobian=True to reproduce the fixed-step orbital uncertainties
     of gaiamock 1.1.0. It does not affect the period search or clipping.
 
@@ -1318,6 +1379,17 @@ def fit_full_astrometric_cascade(
         mostly -9: 9-parameter acceleration solution accepted.
         mostly -7: 7-parameter acceleration solution accepted.
     '''    
+    has_parallax = parallax_priors[0] is not None
+    has_ecc = eccentricity_priors[0] is not None
+    if has_parallax and has_ecc:
+        raise ValueError("Choose either a parallax or an eccentricity prior.")
+    if has_parallax:
+        _validate_parallax_prior(parallax_priors)
+        if reject_outlier and not isinstance(reject_outlier, str):
+            raise ValueError('With a parallax prior, use reject_outlier=False or "clip" in the cascade.')
+    if has_ecc and reject_outlier:
+        raise ValueError('The eccentricity prior requires reject_outlier=False.')
+
     Nret = 23 # number of arguments to return 
     N_visibility_periods = int(np.sum(np.diff(np.sort(t_ast_yr) * 365.25) > 4) + 1)
     if (N_visibility_periods < 12) or (len(ast_obs) < 13): 
@@ -1379,7 +1451,23 @@ def fit_full_astrometric_cascade(
             plot_residuals_7par(t_ast_yr = t_ast_yr, psi = psi, plx_factor = plx_factor, ast_obs = ast_obs, ast_err = ast_err, theta_array = mu, c_funcs = c_funcs)
         return (res, np.ones(len(t_ast_yr), dtype=bool)) if return_mask else res
 
-    res, keep = fit_orbital_solution_nonlinear(t_ast_yr = t_ast_yr, psi = psi, plx_factor = plx_factor, ast_obs = ast_obs, ast_err = ast_err, c_funcs = c_funcs, L = np.array([P_min, 0, 0]), reject_outlier=reject_outlier, optimizer=optimizer, clip_sigma=clip_sigma, max_clipped=max_clipped, return_mask=True)
+    epochs = t_ast_yr, psi, plx_factor, ast_obs, ast_err
+    lower = np.array([P_min, 0., 0.])
+    if has_ecc:
+        a, b = eccentricity_priors
+        if a < 1:
+            lower[2] = 1.e-6  # the Beta density diverges at zero
+        res = fit_orbital_solution_nonlinear_with_eccentricity_prior(
+            *epochs, c_funcs, L=lower, ecc_a=a, ecc_b=b, optimizer=optimizer)
+        keep = np.ones(len(t_ast_yr), dtype=bool)
+    else:
+        fit = fit_orbital_solution_nonlinear
+        kwargs = {}
+        if has_parallax:
+            fit = fit_orbital_solution_nonlinear_with_parallax_prior
+            kwargs = dict(pi0=parallax_priors[0], sig_pi=parallax_priors[1])
+        res, keep = fit(*epochs, c_funcs, L=lower, optimizer=optimizer, reject_outlier=reject_outlier,
+                        clip_sigma=clip_sigma, max_clipped=max_clipped, return_mask=True, **kwargs)
     if isinstance(reject_outlier, str):
         # the orbital solution below uses only the kept epochs
         t_ast_yr, psi, plx_factor, ast_obs, ast_err = t_ast_yr[keep], psi[keep], plx_factor[keep], ast_obs[keep], ast_err[keep]
@@ -1390,14 +1478,20 @@ def fit_full_astrometric_cascade(
     
     # get the linear parameters 
     period, phi_p, ecc = res
-    chi2, mu_linear = get_astrometric_chi2(t_ast_yr = t_ast_yr, psi = psi, plx_factor = plx_factor, ast_obs = ast_obs, ast_err = ast_err, P = period, phi_p = phi_p, ecc = ecc, c_funcs=c_funcs, reject_outlier=reject_outlier)
+    chi2, mu_linear = get_astrometric_chi2(
+        t_ast_yr, psi, plx_factor, ast_obs, ast_err, period, phi_p, ecc, c_funcs,
+        reject_outlier=reject_outlier, parallax_priors=parallax_priors)
     ra_off, pmra, dec_off, pmdec, plx, B, G, A, F = mu_linear
+    if has_parallax:
+        # The search includes the prior penalty. F2 measures only the data residuals.
+        chi2 -= ((plx - parallax_priors[0]) / parallax_priors[1])**2
     p0 = [ra_off, dec_off, plx, pmra, pmdec, period, ecc, phi_p, A, B, F, G]
     
     # get some uncertainties 
     errors, a0_mas, sigma_a0_mas, inc_deg = get_uncertainties_at_best_fit_binary_solution(
         t_ast_yr, psi, plx_factor, ast_obs, ast_err, p0, c_funcs,
         binned=binned, reject_outlier=reject_outlier,
+        parallax_priors=parallax_priors, eccentricity_priors=eccentricity_priors,
         nss_statistics=nss_statistics, legacy_jacobian=legacy_jacobian)
     sig_ra,sig_dec,sig_parallax,sig_pmra,sig_pmdec,sig_period,sig_ecc,sig_phi_p,sig_A,sig_B, sig_F,sig_G = errors
     
@@ -1416,7 +1510,8 @@ def fit_full_astrometric_cascade(
     a0_over_err, parallax_over_error = a0_mas/sigma_a0_mas, plx/sig_parallax
     
     if show_residuals:
-        plot_residuals(t_ast_yr = t_ast_yr, psi = psi, plx_factor = plx_factor, ast_obs = ast_obs, ast_err = ast_err, theta_array = res, c_funcs = c_funcs)
+        plot_residuals(t_ast_yr, psi, plx_factor, ast_obs, ast_err, res, c_funcs,
+                       mu_linear=mu_linear if has_parallax else None)
     
     if verbose: 
         if F2 < 25:
@@ -1443,183 +1538,43 @@ def fit_full_astrometric_cascade(
     return (return_array, keep) if return_mask else return_array
 
 
+def _validate_parallax_prior(prior):
+    if (len(prior) != 2 or prior[0] is None or not np.isfinite(prior).all() or prior[1] <= 0):
+        raise ValueError("parallax_priors must be a finite (mean, sigma) in mas with sigma > 0.")
+
+
 def fit_full_astrometric_cascade_with_parallax_prior(
         t_ast_yr, psi, plx_factor, ast_obs, ast_err, c_funcs, ruwe_min=1.25, skip_acceleration=True, P_min=100,
-        parallax_priors=(0.1, 0.01), nss_statistics='ccd', *, legacy_jacobian=False):
-    '''
-    Fit the astrometric cascade with a Gaussian parallax prior in the orbital fit.
+        parallax_priors=(0.1, 0.01), nss_statistics='ccd', *, legacy_jacobian=False, optimizer=None, **kwargs):
+    """Run fit_full_astrometric_cascade with a Gaussian parallax prior in mas.
 
-    This is similar to fit_full_astrometric_cascade(), but the nonlinear orbital
-    solution uses parallax = parallax_priors[0] +/- parallax_priors[1]. The
-    prior is also included in the uncertainty calculation. This variant uses the
-    parallax-prior annealing C optimizer and does not currently expose the
-    multistart optimizer.
-
-    Returns the same 23-element list and sentinel values as
-    fit_full_astrometric_cascade().
-    '''    
-    Nret = 23 # number of arguments to return 
-    N_visibility_periods = int(np.sum(np.diff(np.sort(t_ast_yr) * 365.25) > 4) + 1)
-    if (N_visibility_periods < 12) or (len(ast_obs) < 13): 
-        return Nret*[0]
-    
-    # check 5-parameter solution 
-    ruwe, mu, sigma_mu = check_ruwe(t_ast_yr = t_ast_yr, psi = psi, plx_factor = plx_factor, ast_obs = ast_obs, ast_err = ast_err)
-    if ruwe < ruwe_min:
-        res =  Nret*[-1] # set most return arguments to -1, but save a few parameters for convenience 
-        res[1] = ruwe 
-        res[2] = mu[-1]
-        res[3] = sigma_mu[-1]
-        return res
-        
-    if c_funcs is None:
-        c_funcs = read_in_C_functions()
-    
-    # mu is  ra, pmra, pmra_dot, pmra_ddot, dec, pmdec, pmdec_dot, pmdec_ddot, plx
-    F2_9par, s_9par, mu, sigma_mu = check_9par(t_ast_yr, psi, plx_factor, ast_obs, ast_err, nss_statistics=nss_statistics)
-    plx_over_err9 = mu[-1]/sigma_mu[-1]
-    if (F2_9par < 25) and (s_9par > 12) and (plx_over_err9 > 2.1*s_9par**1.05) and (not skip_acceleration):
-        res =  Nret*[-9]  # set most return arguments to -9, but save a few parameters for convenience 
-        res[1] = s_9par 
-        res[2], res[3] = mu[-1], sigma_mu[-1] # parallax
-        res[4], res[5] = mu[2], sigma_mu[2] # pmra_dot
-        res[6], res[7] = mu[3], sigma_mu[3] # pmra_ddot
-        res[8], res[9] = mu[6], sigma_mu[6] # pmdec_dot
-        res[10], res[11] = mu[7], sigma_mu[7] # pmdec_ddot
-        res[12] = ruwe 
-        res[13] = F2_9par 
-        return res
-    
-    # mu is ra, pmra, pmra_dot, dec, pmdec, pmdec_dot, plx
-    F2_7par, s_7par, mu, sigma_mu = check_7par(t_ast_yr, psi, plx_factor, ast_obs, ast_err, nss_statistics=nss_statistics)
-    plx_over_err7 = mu[-1]/sigma_mu[-1]
-    if (F2_7par < 25) and (s_7par > 12) and (plx_over_err7 > 1.2*s_7par**1.05) and (not skip_acceleration):
-        res =  Nret*[-7]
-        res[1] = s_7par
-        res[2], res[3] = mu[-1], sigma_mu[-1] # parallax
-        res[4], res[5] = mu[2], sigma_mu[2] # pmra_dot
-        res[6], res[7] = mu[5], sigma_mu[5] # pmdec_dot
-        res[8] = ruwe
-        res[9] = F2_7par
-        return res
-
-    res = fit_orbital_solution_nonlinear_with_parallax_prior(t_ast_yr = t_ast_yr, psi = psi, plx_factor = plx_factor, ast_obs = ast_obs, ast_err = ast_err, c_funcs = c_funcs, L = np.array([P_min, 0, 0]), pi0 = parallax_priors[0], sig_pi = parallax_priors[1])
-    
-    # get the linear parameters 
-    period, phi_p, ecc = res
-    chi2, mu_linear = get_astrometric_chi2(t_ast_yr = t_ast_yr, psi = psi, plx_factor = plx_factor, ast_obs = ast_obs, ast_err = ast_err, P = period, phi_p = phi_p, ecc = ecc, c_funcs=c_funcs, parallax_priors = parallax_priors)
-    ra_off, pmra, dec_off, pmdec, plx, B, G, A, F = mu_linear
-    p0 = [ra_off, dec_off, plx, pmra, pmdec, period, ecc, phi_p, A, B, F, G]
-    
-    # get some uncertainties 
-    errors, a0_mas, sigma_a0_mas, inc_deg = get_uncertainties_at_best_fit_binary_solution(
-        t_ast_yr, psi, plx_factor, ast_obs, ast_err, p0, c_funcs,
-        binned=True, reject_outlier=False, parallax_priors=parallax_priors,
-        nss_statistics=nss_statistics, legacy_jacobian=legacy_jacobian)
-    sig_ra,sig_dec,sig_parallax,sig_pmra,sig_pmdec,sig_period,sig_ecc,sig_phi_p,sig_A,sig_B, sig_F,sig_G = errors
-    
-    Nobs, nu, nu_unbinned = len(ast_obs), len(ast_obs) - 12, len(ast_obs)*8 - 12
-    chi2_red_binned = chi2/nu
-    
-    if use_transit_level_statistics(nss_statistics, True):
-        F2 = transit_level_F2_and_error_inflation(chi2_red_binned, nu)[0]
-    else:
-        F2 = predict_F2_unbinned_data(chi2_red_binned = chi2_red_binned, n_param = 12, N_points = Nobs, Nbin=8)
-    a0_over_err, parallax_over_error = a0_mas/sigma_a0_mas, plx/sig_parallax
-        
-    # lots of stuff that can be useful to return
-    return_array = [plx, sig_parallax, A, sig_A, B, sig_B, F, sig_F, G, sig_G, period, sig_period, phi_p, sig_phi_p, ecc, sig_ecc, inc_deg, a0_mas, sigma_a0_mas, N_visibility_periods, len(t_ast_yr), F2, ruwe]
-    return return_array
+    parallax_priors is (mean, sigma). The default v2 search supports
+    reject_outlier="clip" and return_mask=True. Pass optimizer="annealing"
+    for the original search. F2 excludes the prior penalty in both modes.
+    """
+    if parallax_priors[0] is None:
+        raise ValueError("A Gaussian parallax prior is required.")
+    return fit_full_astrometric_cascade(
+        t_ast_yr, psi, plx_factor, ast_obs, ast_err, c_funcs, ruwe_min=ruwe_min,
+        skip_acceleration=skip_acceleration, P_min=P_min, parallax_priors=parallax_priors,
+        nss_statistics=nss_statistics, legacy_jacobian=legacy_jacobian, optimizer=optimizer, **kwargs)
 
 
 def fit_full_astrometric_cascade_with_eccentricity_prior(
         t_ast_yr, psi, plx_factor, ast_obs, ast_err, c_funcs, ruwe_min=1.25, skip_acceleration=True, P_min=10,
-        eccentricity_priors=(1.0, 3.0), nss_statistics='ccd', *, legacy_jacobian=False):
-    '''
-    Fit the astrometric cascade with a beta prior on eccentricity.
+        eccentricity_priors=(1.0, 3.0), nss_statistics='ccd', *, legacy_jacobian=False, optimizer=None):
+    """Run fit_full_astrometric_cascade with a Beta(a, b) eccentricity prior.
 
-    This is similar to fit_full_astrometric_cascade(), but the nonlinear orbital
-    solution uses ecc ~ Beta(eccentricity_priors[0], eccentricity_priors[1]).
-    The prior is also included in the uncertainty calculation. This variant uses
-    the eccentricity-prior annealing C optimizer and does not currently expose
-    the multistart optimizer.
-
-    Returns the same 23-element list and sentinel values as
-    fit_full_astrometric_cascade().
-    '''    
-    Nret = 23 # number of arguments to return 
-    N_visibility_periods = int(np.sum(np.diff(np.sort(t_ast_yr) * 365.25) > 4) + 1)
-    if (N_visibility_periods < 12) or (len(ast_obs) < 13): 
-        return Nret*[0]
-    
-    # check 5-parameter solution 
-    ruwe, mu, sigma_mu = check_ruwe(t_ast_yr = t_ast_yr, psi = psi, plx_factor = plx_factor, ast_obs = ast_obs, ast_err = ast_err)
-    if ruwe < ruwe_min:
-        res =  Nret*[-1] # set most return arguments to -1, but save a few parameters for convenience 
-        res[1] = ruwe 
-        res[2] = mu[-1]
-        res[3] = sigma_mu[-1]
-        return res
-        
-    if c_funcs is None:
-        c_funcs = read_in_C_functions()
-    
-    # mu is  ra, pmra, pmra_dot, pmra_ddot, dec, pmdec, pmdec_dot, pmdec_ddot, plx
-    F2_9par, s_9par, mu, sigma_mu = check_9par(t_ast_yr, psi, plx_factor, ast_obs, ast_err, nss_statistics=nss_statistics)
-    plx_over_err9 = mu[-1]/sigma_mu[-1]
-    if (F2_9par < 25) and (s_9par > 12) and (plx_over_err9 > 2.1*s_9par**1.05) and (not skip_acceleration):
-        res =  Nret*[-9]  # set most return arguments to -9, but save a few parameters for convenience 
-        res[1] = s_9par 
-        res[2], res[3] = mu[-1], sigma_mu[-1] # parallax
-        res[4], res[5] = mu[2], sigma_mu[2] # pmra_dot
-        res[6], res[7] = mu[3], sigma_mu[3] # pmra_ddot
-        res[8], res[9] = mu[6], sigma_mu[6] # pmdec_dot
-        res[10], res[11] = mu[7], sigma_mu[7] # pmdec_ddot
-        res[12] = ruwe 
-        res[13] = F2_9par 
-        return res
-    
-    # mu is ra, pmra, pmra_dot, dec, pmdec, pmdec_dot, plx
-    F2_7par, s_7par, mu, sigma_mu = check_7par(t_ast_yr, psi, plx_factor, ast_obs, ast_err, nss_statistics=nss_statistics)
-    plx_over_err7 = mu[-1]/sigma_mu[-1]
-    if (F2_7par < 25) and (s_7par > 12) and (plx_over_err7 > 1.2*s_7par**1.05) and (not skip_acceleration):
-        res =  Nret*[-7]
-        res[1] = s_7par
-        res[2], res[3] = mu[-1], sigma_mu[-1] # parallax
-        res[4], res[5] = mu[2], sigma_mu[2] # pmra_dot
-        res[6], res[7] = mu[5], sigma_mu[5] # pmdec_dot
-        res[8] = ruwe
-        res[9] = F2_7par
-        return res
-
-    res = fit_orbital_solution_nonlinear_with_eccentricity_prior(t_ast_yr = t_ast_yr, psi = psi, plx_factor = plx_factor, ast_obs = ast_obs, ast_err = ast_err, c_funcs = c_funcs, L = np.array([P_min, 0, 0]), ecc_a = eccentricity_priors[0], ecc_b = eccentricity_priors[1])
-    
-    # get the linear parameters 
-    period, phi_p, ecc = res
-    chi2, mu_linear = get_astrometric_chi2(t_ast_yr = t_ast_yr, psi = psi, plx_factor = plx_factor, ast_obs = ast_obs, ast_err = ast_err, P = period, phi_p = phi_p, ecc = ecc, c_funcs=c_funcs)
-    ra_off, pmra, dec_off, pmdec, plx, B, G, A, F = mu_linear
-    p0 = [ra_off, dec_off, plx, pmra, pmdec, period, ecc, phi_p, A, B, F, G]
-    
-    # get some uncertainties 
-    errors, a0_mas, sigma_a0_mas, inc_deg = get_uncertainties_at_best_fit_binary_solution(
-        t_ast_yr, psi, plx_factor, ast_obs, ast_err, p0, c_funcs,
-        binned=True, reject_outlier=False, eccentricity_priors=eccentricity_priors,
-        nss_statistics=nss_statistics, legacy_jacobian=legacy_jacobian)
-    sig_ra,sig_dec,sig_parallax,sig_pmra,sig_pmdec,sig_period,sig_ecc,sig_phi_p,sig_A,sig_B, sig_F,sig_G = errors
-    
-    Nobs, nu, nu_unbinned = len(ast_obs), len(ast_obs) - 12, len(ast_obs)*8 - 12
-    chi2_red_binned = chi2/nu
-    
-    if use_transit_level_statistics(nss_statistics, True):
-        F2 = transit_level_F2_and_error_inflation(chi2_red_binned, nu)[0]
-    else:
-        F2 = predict_F2_unbinned_data(chi2_red_binned = chi2_red_binned, n_param = 12, N_points = Nobs, Nbin=8)
-    a0_over_err, parallax_over_error = a0_mas/sigma_a0_mas, plx/sig_parallax
-        
-    # lots of stuff that can be useful to return
-    return_array = [plx, sig_parallax, A, sig_A, B, sig_B, F, sig_F, G, sig_G, period, sig_period, phi_p, sig_phi_p, ecc, sig_ecc, inc_deg, a0_mas, sigma_a0_mas, N_visibility_periods, len(t_ast_yr), F2, ruwe]
-    return return_array
-
+    eccentricity_priors is (a, b). The default search is v2. Pass
+    optimizer="annealing" for the original search. Returns the same 23
+    values as fit_full_astrometric_cascade, including data-only F2.
+    """
+    if eccentricity_priors[0] is None:
+        raise ValueError("A Beta eccentricity prior is required.")
+    return fit_full_astrometric_cascade(
+        t_ast_yr, psi, plx_factor, ast_obs, ast_err, c_funcs, ruwe_min=ruwe_min,
+        skip_acceleration=skip_acceleration, P_min=P_min, eccentricity_priors=eccentricity_priors,
+        nss_statistics=nss_statistics, legacy_jacobian=legacy_jacobian, optimizer=optimizer)
 
 
 def run_full_astrometric_cascade(ra, dec, parallax, pmra, pmdec, m1, m2, period, Tp, ecc, omega, inc_deg, w, phot_g_mean_mag, f, data_release, c_funcs, verbose=False, show_residuals=False, ruwe_min = 1.4, skip_acceleration=False, binned = True, nss_statistics = 'ccd'):
@@ -2175,29 +2130,35 @@ def get_companion_mass_from_mass_function(M1, a0_mas, period, parallax, fluxrati
     # If no solution is found within max_iter iterations
     raise ValueError("Solution did not converge")
     
-def get_astrometric_likelihoods_worker(t_ast_yr, psi, plx_factor, ast_obs, ast_err, samples):
+def get_astrometric_likelihoods_worker(t_ast_yr, psi, plx_factor, ast_obs, ast_err, samples, *, parallax_priors=(None, -1)):
     '''
     call this function through multiprocessing
     this function calculates the likelihood of a large number of samples (from generate_prior_samples()). It is useful
     for rejection sampling in the low-SNR regime. 
     t_ast_yr, psi, plx_factor, ast_obs, ast_err: arrays of epoch astrometry
     samples: (P, ecc, phi_p) arrays from generate_prior_samples()
+    parallax_priors: optional Gaussian (mean, sigma) in mas. Include the
+    penalty in the linear solve and return -0.5 times the total chi2.
     '''
     c_funcs = read_in_C_functions()
     
     P, ecc, phi_p = samples
-    t_ast_yr_double = t_ast_yr.astype(np.double)
-    psi_double = psi.astype(np.double)
-    plx_factor_double = plx_factor.astype(np.double)
-    ast_obs_double = ast_obs.astype(np.double)
-    ast_err_double = ast_err.astype(np.double)
-    P_double = P.astype(np.double)
-    phi_p_double = phi_p.astype(np.double)
-    ecc_double = ecc.astype(np.double)
-
-    lnL_array = np.empty(len(P), dtype = np.double)
-        
-    c_funcs.get_likelihoods_astrometry(ctypes.c_int(len(t_ast_yr)), ctypes.c_int(len(P)), ctypes.c_void_p(t_ast_yr_double.ctypes.data),ctypes.c_void_p(psi_double.ctypes.data), ctypes.c_void_p(plx_factor_double.ctypes.data), ctypes.c_void_p(ast_obs_double.ctypes.data), ctypes.c_void_p(ast_err_double.ctypes.data), ctypes.c_void_p(P_double.ctypes.data), ctypes.c_void_p(phi_p_double.ctypes.data), ctypes.c_void_p(ecc_double.ctypes.data),  ctypes.c_void_p(lnL_array.ctypes.data))
+    arrays = [np.ascontiguousarray(a, dtype=np.double) for a in
+              (t_ast_yr, psi, plx_factor, ast_obs, ast_err, P, phi_p, ecc)]
+    n, count = arrays[0].size, arrays[5].size
+    if not n or any(a.shape != (n,) for a in arrays[:5]):
+        raise ValueError("Epoch inputs must be nonempty 1D arrays of equal length.")
+    if any(a.shape != (count,) for a in arrays[5:]):
+        raise ValueError("P, ecc and phi_p samples must be 1D arrays of equal length.")
+    lnL_array = np.empty(count, dtype=np.double)
+    args = [ctypes.c_int(n), ctypes.c_int(count)]
+    args.extend(ctypes.c_void_p(a.ctypes.data) for a in arrays)
+    out = ctypes.c_void_p(lnL_array.ctypes.data)
+    if parallax_priors[0] is None:
+        c_funcs.get_likelihoods_astrometry(*args, out)
+    else:
+        _validate_parallax_prior(parallax_priors)
+        c_funcs.get_likelihoods_astrometry_prior(*args, *map(ctypes.c_double, parallax_priors), out)
     return lnL_array
 
 
@@ -2216,13 +2177,14 @@ def generate_prior_samples(N_samps, P_range = [10, 10000]):
     return (P, ecc, phi_p)
     
 
-def get_astrometric_likelihoods(t_ast_yr, psi, plx_factor, ast_obs, ast_err, samples):
+def get_astrometric_likelihoods(t_ast_yr, psi, plx_factor, ast_obs, ast_err, samples, *, parallax_priors=(None, -1)):
     '''
     this function evaluates the likelihood for a set of astrometric measurements characterized by 
         (t_ast_yr, psi, plx_factor, ast_obs, ast_err) on a set of sample (P, e, phi_0)
     
     on a 14-core M4 Pro laptop, this evaluates 10^7 likelihood samples (75 epochs) in about 6 seconds 
-    returns L = np.exp(lnL)
+    Returns log likelihoods (-chi2/2). Set parallax_priors=(mean, sigma)
+    in mas to include a Gaussian parallax constraint in the profiled fit.
     '''
     from joblib import Parallel, delayed 
     edges = np.linspace(0, len(samples[0]), joblib.cpu_count()+1).astype(int)
@@ -2230,7 +2192,8 @@ def get_astrometric_likelihoods(t_ast_yr, psi, plx_factor, ast_obs, ast_err, sam
     def run_this_j(j):
         '''Evaluate one chunk of prior samples in a worker process.'''
         these_samples = [samples[i][edges[j]:edges[j+1]] for i in range(3)]
-        return get_astrometric_likelihoods_worker(t_ast_yr = t_ast_yr, psi = psi, plx_factor = plx_factor, ast_obs = ast_obs, ast_err = ast_err, samples = these_samples)
+        return get_astrometric_likelihoods_worker(t_ast_yr, psi, plx_factor, ast_obs, ast_err,
+                                                  these_samples, parallax_priors=parallax_priors)
         
     res = Parallel(n_jobs=joblib.cpu_count())(delayed(run_this_j)(x) for x in range(joblib.cpu_count()))
     lnL = np.concatenate(res)

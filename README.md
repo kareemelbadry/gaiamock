@@ -63,6 +63,28 @@ This code is regularly updated and includes functionality beyond what is shown i
 
 The release distribution is licensed under GPL-3.0-or-later because it links to GNU GSL. The original MIT notice for gaiamock-authored source is retained. Each official wheel includes the complete corresponding source for gaiamock and its bundled GSL in `gaiamock/_sources/`. See [THIRD_PARTY_NOTICES](https://github.com/kareemelbadry/gaiamock/blob/main/THIRD_PARTY_NOTICES) for license details and rebuild instructions.
 
+## Fitting an orbit with a prior
+
+The development version uses the v2 multistart search for both prior fitters. The [orbit-fitting tutorial](docs/orbit_fitting_tutorial.ipynb) compares three fits to the same mock epochs. To try either prior, install the checkout with `python -m pip install -e .` and use the same epoch arrays as in the tutorial.
+
+```python
+import gaiamock as gm
+
+epochs = (t_ast_yr, psi, plx_factor, ast_obs, ast_err)
+lib = gm.read_in_C_functions()
+options = dict(ruwe_min=0, skip_acceleration=True, P_min=10)
+beta = gm.fit_full_astrometric_cascade(
+    *epochs, lib, eccentricity_priors=(1., 3.), **options)
+cluster = gm.fit_full_astrometric_cascade(
+    *epochs, lib, parallax_priors=(0.56, 0.02), **options)
+```
+
+Choose one prior per fit. A Beta(1, 3) prior adds `-4 log(1 - e)` to the objective and favors lower eccentricities. For an independent distance constraint, supply a **Gaussian parallax mean and standard deviation in mas**, on the same zero point as the epoch astrometry. The example assumes a cluster parallax of 0.56 ± 0.02 mas. A Gaussian in distance generally gives an asymmetric distribution in parallax.
+
+The prior applies at the orbital stage. The earlier single-star and acceleration checks remain unconstrained. F2 and uncertainty inflation use only the astrometric residuals. With a parallax prior, `reject_outlier="clip"` clips epochs while keeping the prior in every refit. For a Beta prior, supply the retained epochs directly.
+
+The existing `fit_full_astrometric_cascade_with_eccentricity_prior` and `fit_full_astrometric_cascade_with_parallax_prior` functions keep their original defaults for the period bounds and screening. Pass `optimizer="annealing"` to repeat the older search. At fixed period, phase and eccentricity, `get_astrometric_chi2` and `get_astrometric_likelihoods` accept `parallax_priors=(mean, sigma)` and include the Gaussian penalty.
+
 ## OpenOrbit v2.4
 
 The `gaiamock.dr4` module implements the per-source reduction, orbit search, cuts and flags used for the **OpenOrbit** catalog of Gaia DR4 astrometric binaries (El-Badry et al. 2026). The release contains 4,141,690 solutions, including 3,670,350 with `flag_bits == 0`. The [catalog notebook](https://github.com/kareemelbadry/gaiamock/blob/main/docs/dr4_catalog_example.ipynb) compares five refits with `OpenOrbit_v2.4.fits`. The [simulation notebook](https://github.com/kareemelbadry/gaiamock/blob/main/docs/dr4_simulation_demo.ipynb) demonstrates the cuts and flags on mock data.
